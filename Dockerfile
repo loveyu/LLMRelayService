@@ -14,7 +14,7 @@ RUN bun install --frozen-lockfile
 # Copy source, build frontend static assets, and bundle TS backend into a single file
 COPY . .
 RUN bun run build \
-  && mkdir -p /app/bundle/src /app/bundle/logs /app/bundle/node_modules/@dqbd/tiktoken \
+  && mkdir -p /app/bundle/src /app/bundle/logs /app/bundle/node_modules/@dqbd/tiktoken /app/syslib \
   && bun build src/server.ts --target=bun --outdir=/app/bundle/src --external @dqbd/tiktoken --minify \
   && cp src/degraded.html /app/bundle/src/ \
   && cp -r dist drizzle /app/bundle/ \
@@ -26,13 +26,18 @@ RUN bun run build \
     node_modules/@dqbd/tiktoken/tiktoken_bg.js \
     node_modules/@dqbd/tiktoken/tiktoken_bg.cjs \
     node_modules/@dqbd/tiktoken/tiktoken_bg.wasm \
-    /app/bundle/node_modules/@dqbd/tiktoken/
+    /app/bundle/node_modules/@dqbd/tiktoken/ \
+  && LIBGCC_PATH=$(ls /usr/lib/*-linux-gnu/libgcc_s.so.1 /lib/*-linux-gnu/libgcc_s.so.1 2>/dev/null | head -n 1) \
+  && LIBGCC_DIR=$(dirname "$LIBGCC_PATH" | sed 's|^/lib/|/usr/lib/|') \
+  && mkdir -p "/app/syslib${LIBGCC_DIR}" \
+  && cp -L "$LIBGCC_PATH" "/app/syslib${LIBGCC_DIR}/libgcc_s.so.1"
 
 # ── Stage 2: Runtime (Debian distroless, glibc, no shell/curl) ────────────────
 FROM ${RUNNER_IMAGE} AS runner
 
 WORKDIR /app
 
+COPY --from=builder /app/syslib/usr/lib /usr/lib
 COPY --from=builder /app/bundle /app
 
 # Copy pre-built Rust binary (built in CI)

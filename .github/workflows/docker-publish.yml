@@ -98,6 +98,27 @@ jobs:
             type=match,pattern=(\d+\.\d+\.\d+\.\d+)
             type=match,pattern=v(.*),group=1
 
+      - name: Build local Docker image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: lrs-ci-smoke:test
+          cache-from: type=gha
+
+      - name: Smoke test distroless runtime (rust-proxy + tiktoken)
+        run: |
+          # 验证 rust-proxy 动态库完整（如 libgcc_s.so.1），空 stdin 会正常返回 JSON 解析错而非缺少共享库
+          set +e
+          OUT=$(echo "" | docker run --rm -i --entrypoint /usr/local/bin/rust-proxy lrs-ci-smoke:test --fetch-json 2>&1)
+          echo "$OUT"
+          if echo "$OUT" | grep -qi "error while loading shared libraries"; then
+            echo "FATAL: rust-proxy missing shared library in distroless image"
+            exit 1
+          fi
+          set -e
+          docker run --rm --entrypoint /usr/local/bin/bun lrs-ci-smoke:test -e 'import { encoding_for_model } from "@dqbd/tiktoken"; if (encoding_for_model("gpt-4").encode("ok").length <= 0) process.exit(1); console.log("smoke ok");'
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
