@@ -23,7 +23,7 @@ pub struct ConcurrencyPermit {
 
 impl Drop for ConcurrencyPermit {
     fn drop(&mut self) {
-        let Ok(mut active) = self.active.lock() else { return };
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rule_id) = self.rule_id.as_ref()
             && let Some(value) = active.rules.get_mut(rule_id)
         {
@@ -39,7 +39,13 @@ impl Drop for ConcurrencyPermit {
 
 impl ConcurrencyLimits {
     pub fn current(&self, rule_id: &str) -> usize {
-        self.active.lock().ok().and_then(|active| active.rules.get(rule_id).copied()).unwrap_or(0)
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rules
+            .get(rule_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn try_acquire(
@@ -52,9 +58,7 @@ impl ConcurrencyLimits {
         if max_concurrency == 0 {
             return None;
         }
-        let Ok(mut active) = self.active.lock() else {
-            return None;
-        };
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let value = active.rules.entry(rule_id.to_string()).or_default();
         if *value >= max_concurrency {
             return None;
@@ -68,6 +72,25 @@ impl ConcurrencyLimits {
             model: model.to_string(),
             active: Arc::clone(&self.active),
         })
+    }
+
+    /// 所有候选均满载而兜底放行时，仍将请求计入对应规则活跃数，避免槽位短暂归零后持续超卖。
+    pub fn acquire_unbounded(
+        &self,
+        rule_id: &str,
+        channel: &str,
+        model: &str,
+    ) -> ConcurrencyPermit {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active.rules.entry(rule_id.to_string()).or_default() += 1;
+        *active.channels.entry(channel.to_string()).or_default() += 1;
+        *active.models.entry((channel.to_string(), model.to_string())).or_default() += 1;
+        ConcurrencyPermit {
+            rule_id: Some(rule_id.to_string()),
+            channel: channel.to_string(),
+            model: model.to_string(),
+            active: Arc::clone(&self.active),
+        }
     }
 
     /// 未绑定规则的请求也纳入实时观测，但不参与任何上限判断。
@@ -87,15 +110,11 @@ impl ConcurrencyLimits {
         &self,
         rules: &HashMap<String, ConcurrencyRuleConfig>,
     ) -> Vec<ConcurrencyRuleRuntime> {
-        let active = self.active.lock().ok();
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut result: Vec<_> = rules
             .values()
             .map(|rule| {
-                let active_requests = active
-                    .as_ref()
-                    .and_then(|value| value.rules.get(&rule.id))
-                    .copied()
-                    .unwrap_or(0);
+                let active_requests = active.rules.get(&rule.id).copied().unwrap_or(0);
                 ConcurrencyRuleRuntime {
                     id: rule.id.clone(),
                     name: rule.name.clone(),
@@ -121,9 +140,7 @@ fn decrement<K: std::hash::Hash + Eq + Clone>(values: &mut HashMap<K, usize>, ke
 
 impl ConcurrencyLimits {
     pub fn channel_snapshot(&self) -> Vec<ConcurrencyChannelRuntime> {
-        let Ok(active) = self.active.lock() else {
-            return Vec::new();
-        };
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut by_channel: HashMap<String, Vec<ConcurrencyModelRuntime>> = HashMap::new();
         for ((channel, model), active_requests) in &active.models {
             by_channel.entry(channel.clone()).or_default().push(ConcurrencyModelRuntime {

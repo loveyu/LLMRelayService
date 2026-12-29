@@ -109,6 +109,34 @@ impl CircuitBreaker {
     pub async fn record_connect_success(&self, key: &str) {
         self.states.lock().await.remove(key);
     }
+
+    /// 只读检查某路由当前是否仍处于熔断跳过期（不消费 HalfOpen 探活机会），用于 fallback 筛选。
+    pub async fn is_open(&self, key: &str, enabled: bool, cooldown_ms: u64) -> bool {
+        if !enabled {
+            return false;
+        }
+        let cooldown = Duration::from_millis(cooldown_ms);
+        let now = Instant::now();
+        let states = self.states.lock().await;
+        match states.get(key).copied() {
+            Some(CircuitState::Open { opened_at }) => {
+                now.saturating_duration_since(opened_at) < cooldown
+            }
+            Some(CircuitState::HalfOpen { probe_started_at }) => {
+                now.saturating_duration_since(probe_started_at) < cooldown
+            }
+            _ => false,
+        }
+    }
+
+    pub async fn clear(&self) {
+        self.states.lock().await.clear();
+    }
+
+    /// 配置热更新时清理已删除或已改址渠道的陈旧熔断状态。
+    pub async fn retain_active_keys(&self, valid_keys: &std::collections::HashSet<String>) {
+        self.states.lock().await.retain(|key, _| valid_keys.contains(key));
+    }
 }
 
 pub fn route_key(channel_name: &str, target_url: &str) -> String {

@@ -55,6 +55,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100 * 1024 * 1024);
 
+    const ADMIN_MAX_BODY_BYTES: usize = 16 * 1024;
+    let admin_routes = Router::new()
+        // 渠道连通性测试：本机 TS 控制台/OpenAPI 经此走 Rust 测试上游，TS 旧实现逐步废弃。
+        .route("/admin/providers/{channel_name}/test", post(provider_test::test_provider_handler))
+        .route("/admin/rate-limit-cooldowns", get(rate_limit_admin::list_cooldowns_handler))
+        .route("/admin/rate-limit-cooldowns/clear", post(rate_limit_admin::clear_cooldowns_handler))
+        .route("/admin/concurrency-rules", get(concurrency_rules_handler))
+        .layer(axum::middleware::from_fn_with_state(app_state.clone(), require_admin_middleware))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(ADMIN_MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(ADMIN_MAX_BODY_BYTES));
+
     let app = Router::new()
         .route("/health", get(health_handler))
         // 部分客户端会在配置 Base URL 时用 HEAD {base}/api/hello 探测服务可达性。
@@ -65,16 +76,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/v1/models", get(models_handler))
         .route("/openai/v1/models", get(models_handler))
         .route("/anthropic/v1/models", get(models_handler))
-        // 渠道连通性测试：本机 TS 控制台/OpenAPI 经此走 Rust 测试上游，TS 旧实现逐步废弃。
-        .route("/admin/providers/{channel_name}/test", post(provider_test::test_provider_handler))
-        .route("/admin/rate-limit-cooldowns", get(rate_limit_admin::list_cooldowns_handler))
-        .route("/admin/rate-limit-cooldowns/clear", post(rate_limit_admin::clear_cooldowns_handler))
-        .route("/admin/concurrency-rules", get(concurrency_rules_handler))
         .fallback(proxy::proxy_handler)
         .layer(tower_http::limit::RequestBodyLimitLayer::new(max_body_bytes))
         // axum 的 body 提取器(Bytes/String/Json)另有 DefaultBodyLimit(默认仅 2MB),
         // 跟上面 tower-http 层是两套机制;必须同步抬高,否则大 body(图片)在提取阶段就被 413。
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        .merge(admin_routes)
         .layer(cors)
         .with_state(app_state.clone());
 
@@ -94,6 +101,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 {
                     app_state.rate_limit_cooldowns.clear(None, None);
                 }
+                if !config.failover.enabled || !config.failover.circuit_breaker_enabled {
+                    app_state.circuit_breaker.clear().await;
+                } else {
+                    let valid_keys: std::collections::HashSet<String> = config
+                        .providers
+                        .iter()
+                        .filter(|(_, entry)| entry.enabled)
+                        .map(|(name, entry)| {
+                            circuit_breaker::route_key(name, &entry.target_base_url)
+                        })
+                        .collect();
+                    app_state.circuit_breaker.retain_active_keys(&valid_keys).await;
+                }
+                app_state.test_requires_stream.write().await.clear();
                 app_state.update_connect_timeout(config.timeouts.connect_timeout_ms).await;
                 let new_routing = RoutingTable::from_payload(config);
                 {
@@ -118,25 +139,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-async fn models_handler(
+async fn require_admin_middleware(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-) -> impl axum::response::IntoResponse {
-    let rt = state.routing.read().await;
-    // Collect all unique model names from providers
-    let mut model_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !provider_test::is_admin(req.headers(), &state.gateway_admin_key) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未授权" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+fn collect_visible_models(
+    rt: &RoutingTable,
+    forced_type: Option<&config::UpstreamType>,
+) -> std::collections::BTreeSet<String> {
+    let mut model_set = std::collections::BTreeSet::new();
     for entry in rt.providers.values() {
-        if entry.enabled
-            && let Some(ref entry_models) = entry.models
+        if !entry.enabled
+            || entry.routing_visibility.as_ref() == Some(&config::RoutingVisibility::ExplicitOnly)
         {
+            continue;
+        }
+        if let Some(expected) = forced_type
+            && &entry.upstream_type != expected
+        {
+            continue;
+        }
+        if let Some(ref entry_models) = entry.models {
             for m in entry_models {
                 model_set.insert(m.model.clone());
             }
         }
     }
-    // Also collect alias names
-    for alias in rt.aliases.keys() {
-        model_set.insert(alias.clone());
+    for (alias, target) in &rt.aliases {
+        if !target.visible {
+            continue;
+        }
+        let targets = target.targets.as_deref().unwrap_or(&[]);
+        let has_enabled_target = if targets.is_empty() {
+            provider_matches_type(&rt.providers, &target.provider, forced_type)
+        } else {
+            targets.iter().any(|t| provider_matches_type(&rt.providers, &t.provider, forced_type))
+        };
+        if has_enabled_target {
+            model_set.insert(alias.clone());
+        }
     }
+    model_set
+}
+
+fn provider_matches_type(
+    providers: &std::collections::HashMap<String, config::ConfigEntry>,
+    reference: &str,
+    forced_type: Option<&config::UpstreamType>,
+) -> bool {
+    let entry = providers
+        .get(reference)
+        .or_else(|| providers.values().find(|e| e.provider_uuid.as_deref() == Some(reference)));
+    let Some(entry) = entry else {
+        return false;
+    };
+    if !entry.enabled {
+        return false;
+    }
+    forced_type.is_none_or(|expected| &entry.upstream_type == expected)
+}
+
+async fn models_handler(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> impl axum::response::IntoResponse {
+    let (_, forced_type) = routing::parse_type_forced_prefix(uri.path());
+    let model_set = {
+        let rt = state.routing.read().await;
+        collect_visible_models(&rt, forced_type.as_ref())
+    };
     let data: Vec<serde_json::Value> = model_set
         .iter()
         .map(|id| {
@@ -261,9 +344,16 @@ struct FetchJsonCliRequest {
 async fn run_fetch_json_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::io::{Read, Write};
 
+    const MAX_STDIN_BYTES: u64 = 64 * 1024;
     let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
+    std::io::stdin().take(MAX_STDIN_BYTES + 1).read_to_string(&mut input)?;
+    if input.len() as u64 > MAX_STDIN_BYTES {
+        return Err("stdin request exceeded 64KB limit".into());
+    }
     let req: FetchJsonCliRequest = serde_json::from_str(&input)?;
+    if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+        return Err("External resource URL must use http:// or https://".into());
+    }
 
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(req.timeout_ms.max(1000)))
@@ -271,9 +361,10 @@ async fn run_fetch_json_cli() -> Result<(), Box<dyn std::error::Error + Send + S
     if let Some(proxy_url) = req.proxy.as_deref()
         && !proxy_url.is_empty()
     {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| e.without_url())?;
+        builder = builder.proxy(proxy);
     }
-    let client = builder.build()?;
+    let client = builder.build().map_err(|e| e.without_url())?;
     let mut resp = client.get(&req.url).send().await.map_err(|e| e.without_url())?;
     let status = resp.status();
     if !status.is_success() {

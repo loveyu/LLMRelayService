@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Notify, RwLock};
 
-const UPSTREAM_TOTAL_TIMEOUT_SECS: u64 = 600;
+const MIN_CONNECT_TIMEOUT_MS: u64 = 100;
 
 #[derive(Clone)]
 struct UpstreamHttpClient {
@@ -18,9 +18,12 @@ struct UpstreamHttpClient {
 }
 
 fn build_http_client(connect_timeout_ms: u64) -> reqwest::Client {
+    // 仅设置建连超时；首字节超时由 proxy 侧 tokio::time::timeout 控制，
+    // 流式/非流式响应体读取由 IdleTimeoutStream 控制，避免固定总超时截断活跃长流。
     reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(connect_timeout_ms))
-        .timeout(std::time::Duration::from_secs(UPSTREAM_TOTAL_TIMEOUT_SECS))
+        .connect_timeout(std::time::Duration::from_millis(
+            connect_timeout_ms.max(MIN_CONNECT_TIMEOUT_MS),
+        ))
         // 禁止自动跟随上游重定向，避免恶意 302 触发内网 SSRF 或跨站泄露 x-api-key
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -31,8 +34,6 @@ fn build_http_client(connect_timeout_ms: u64) -> reqwest::Client {
 pub struct RoutingTable {
     pub providers: HashMap<String, ConfigEntry>,
     pub aliases: HashMap<String, AliasTarget>,
-    #[expect(dead_code)]
-    pub uuid_to_channel: HashMap<String, String>,
     pub failover: GatewayFailoverPolicy,
     pub timeouts: GatewayTimeoutSettings,
     pub api_keys: HashMap<String, ApiKeyInfo>,
@@ -41,13 +42,6 @@ pub struct RoutingTable {
 
 impl RoutingTable {
     pub fn from_payload(payload: crate::config::SyncConfigPayload) -> Self {
-        let mut uuid_to_channel = HashMap::new();
-        for (name, entry) in &payload.providers {
-            if let Some(ref uuid) = entry.provider_uuid {
-                uuid_to_channel.insert(uuid.clone(), name.clone());
-            }
-        }
-
         let mut api_keys_map = HashMap::new();
         for key in &payload.api_keys {
             api_keys_map.insert(key.key_hash.clone(), key.clone());
@@ -56,7 +50,6 @@ impl RoutingTable {
         RoutingTable {
             providers: payload.providers,
             aliases: payload.aliases,
-            uuid_to_channel,
             failover: payload.failover,
             timeouts: payload.timeouts,
             api_keys: api_keys_map,

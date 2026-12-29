@@ -27,7 +27,6 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 
 pub fn authenticate(
     headers: &axum::http::HeaderMap,
-    _route: &crate::routing::RouteResult,
     gateway_admin_key: &str,
     api_keys: &HashMap<String, ApiKeyInfo>,
 ) -> Result<AuthResult, (axum::http::StatusCode, String)> {
@@ -82,17 +81,28 @@ pub fn is_model_allowed(model: &str, patterns: &[String]) -> bool {
     })
 }
 
-fn extract_credentials(headers: &axum::http::HeaderMap) -> Vec<String> {
+pub(crate) fn extract_credentials(headers: &axum::http::HeaderMap) -> Vec<String> {
     let mut creds = Vec::new();
 
     if let Some(val) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        creds.push(val.trim().to_string());
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            creds.push(trimmed.to_string());
+        }
     }
 
-    if let Some(val) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = val.strip_prefix("Bearer ")
-    {
-        creds.push(token.trim().to_string());
+    if let Some(val) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if trimmed.len() > 6
+            && trimmed.is_char_boundary(6)
+            && trimmed[..6].eq_ignore_ascii_case("bearer")
+            && trimmed.as_bytes()[6].is_ascii_whitespace()
+        {
+            let token = trimmed[6..].trim();
+            if !token.is_empty() {
+                creds.push(token.to_string());
+            }
+        }
     }
 
     creds

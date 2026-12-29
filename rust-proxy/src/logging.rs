@@ -9,6 +9,7 @@ use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const DEFAULT_LOG_RETENTION_DAYS: i64 = 30;
+const MAX_LOG_RETENTION_DAYS: i64 = 36_500;
 const LOG_FILE_PREFIX: &str = "rust-proxy.log.";
 
 struct DailyFileAppender {
@@ -66,7 +67,8 @@ pub fn init() -> Result<WorkerGuard, Box<dyn std::error::Error + Send + Sync>> {
     let retention_days = std::env::var("LOG_RETENTION_DAYS")
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_LOG_RETENTION_DAYS);
+        .unwrap_or(DEFAULT_LOG_RETENTION_DAYS)
+        .clamp(0, MAX_LOG_RETENTION_DAYS);
     let file_appender = DailyFileAppender::new(&log_dir, timezone, retention_days)?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -117,7 +119,13 @@ fn cleanup_old_logs(directory: &Path, timezone: Tz, retention_days: i64) {
     if retention_days <= 0 {
         return;
     }
-    let cutoff = (local_now(timezone) - Duration::days(retention_days)).date_naive();
+    let Some(delta) = Duration::try_days(retention_days.min(MAX_LOG_RETENTION_DAYS)) else {
+        return;
+    };
+    let Some(cutoff_dt) = local_now(timezone).checked_sub_signed(delta) else {
+        return;
+    };
+    let cutoff = cutoff_dt.date_naive();
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };

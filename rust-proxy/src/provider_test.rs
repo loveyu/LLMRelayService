@@ -89,17 +89,9 @@ impl TestOutcome {
     }
 }
 
-/// 把上游响应头转成 JSON 对象（key→字符串值；非 UTF-8 值按空串兜底），
-/// 与真实转发路径（proxy.rs）落库的 response_headers 结构保持一致。
+/// 把上游响应头转成 JSON 对象（并对敏感头统一脱敏），与真实转发路径落库结构一致。
 fn header_map_to_json(headers: &HeaderMap) -> Value {
-    let mut map = serde_json::Map::new();
-    for (name, value) in headers.iter() {
-        map.insert(
-            name.as_str().to_string(),
-            Value::String(value.to_str().unwrap_or("").to_string()),
-        );
-    }
-    Value::Object(map)
+    crate::proxy::redacted_reqwest_headers(headers)
 }
 
 /// 一次探测的结局：要么给出最终结果，要么提示需要切换为流式重试。
@@ -118,18 +110,9 @@ pub(crate) fn is_admin(headers: &HeaderMap, gateway_admin_key: &str) -> bool {
     if gateway_admin_key.is_empty() {
         return false;
     }
-    if let Some(v) = headers.get("x-api-key").and_then(|h| h.to_str().ok())
-        && crate::auth::constant_time_eq(v.trim(), gateway_admin_key)
-    {
-        return true;
-    }
-    if let Some(v) = headers.get("authorization").and_then(|h| h.to_str().ok())
-        && let Some(token) = v.strip_prefix("Bearer ")
-        && crate::auth::constant_time_eq(token.trim(), gateway_admin_key)
-    {
-        return true;
-    }
-    false
+    crate::auth::extract_credentials(headers)
+        .iter()
+        .any(|cred| crate::auth::constant_time_eq(cred, gateway_admin_key))
 }
 
 pub async fn test_provider_handler(
@@ -243,18 +226,14 @@ pub async fn test_provider_handler(
             .send()
             .await?;
             let latency_ms = start.elapsed().as_millis();
-            Ok::<_, reqwest::Error>(
-                handle_upstream_response(resp, &test_model, latency_ms, is_anthropic).await,
-            )
+            handle_upstream_response(resp, &test_model, latency_ms, is_anthropic).await
         })
         .await;
 
         match probe_result {
             Ok(Ok(ProbeOutcome::Final(o))) => o,
             Ok(Ok(ProbeOutcome::RetryStreaming)) => {
-                // 首次探测到上游强制流式：记下，后续该组合直接走流式
-                state.test_requires_stream.write().await.insert(mem_key);
-                run_streaming_probe(
+                let stream_outcome = run_streaming_probe(
                     &state,
                     &test_url,
                     &auth_header,
@@ -262,7 +241,12 @@ pub async fn test_provider_handler(
                     &test_model,
                     is_anthropic,
                 )
-                .await
+                .await;
+                // 仅当流式重试实际探测成功时才记入流式记忆，避免误判污染缓存
+                if stream_outcome.result.status == "ok" {
+                    state.test_requires_stream.write().await.insert(mem_key);
+                }
+                stream_outcome
             }
             Ok(Err(err)) => connection_error(&test_model, start.elapsed().as_millis(), err),
             Err(_) => timeout_error(&test_model),
@@ -301,9 +285,7 @@ async fn run_streaming_probe(
                 .send()
                 .await?;
         let latency_ms = start.elapsed().as_millis();
-        Ok::<_, reqwest::Error>(
-            handle_stream_response(resp, test_model, latency_ms, is_anthropic).await,
-        )
+        handle_stream_response(resp, test_model, latency_ms, is_anthropic).await
     })
     .await;
 
@@ -352,9 +334,9 @@ fn build_probe_request(
 
 const MAX_PROBE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-async fn read_bounded_text(mut resp: reqwest::Response) -> String {
+async fn read_bounded_text(mut resp: reqwest::Response) -> Result<String, reqwest::Error> {
     let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    while let Some(chunk) = resp.chunk().await? {
         let remaining = MAX_PROBE_RESPONSE_BYTES.saturating_sub(buf.len());
         if remaining == 0 {
             break;
@@ -364,7 +346,7 @@ async fn read_bounded_text(mut resp: reqwest::Response) -> String {
             break;
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn handle_upstream_response(
@@ -372,15 +354,15 @@ async fn handle_upstream_response(
     test_model: &str,
     latency_ms: u128,
     is_anthropic: bool,
-) -> ProbeOutcome {
+) -> Result<ProbeOutcome, reqwest::Error> {
     let status_code = resp.status().as_u16();
     let hdrs = header_map_to_json(resp.headers());
 
     if resp.status().is_success() {
-        let body = read_bounded_text(resp).await;
+        let body = read_bounded_text(resp).await?;
         let data: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let (content, has_thinking, stop_reason) = extract_content(&data, is_anthropic);
-        return ProbeOutcome::Final(TestOutcome::new(
+        return Ok(ProbeOutcome::Final(TestOutcome::new(
             build_success_result(
                 &content,
                 has_thinking,
@@ -392,15 +374,15 @@ async fn handle_upstream_response(
             ),
             false,
             hdrs,
-        ));
+        )));
     }
 
     // 非 2xx：解析上游错误，给出友好提示（与 TS 旧实现一致）
-    let error_text = read_bounded_text(resp).await;
+    let error_text = read_bounded_text(resp).await?;
 
-    // 上游要求必须流式：切换为 stream=true 重试
-    if looks_like_stream_required(&error_text) {
-        return ProbeOutcome::RetryStreaming;
+    // 仅在 400/422 参数错误时判断是否要求必须流式，避免 401/403/5xx 误触发
+    if matches!(status_code, 400 | 422) && looks_like_stream_required(&error_text) {
+        return Ok(ProbeOutcome::RetryStreaming);
     }
 
     let error_detail = parse_error_detail(&error_text);
@@ -423,11 +405,11 @@ async fn handle_upstream_response(
                 .unwrap_or_else(|_| Value::String(error_text.chars().take(1000).collect())),
         )
     };
-    ProbeOutcome::Final(TestOutcome::new(
+    Ok(ProbeOutcome::Final(TestOutcome::new(
         TestResult::new("error", status_code, friendly, latency_ms, test_model, raw),
         false,
         hdrs,
-    ))
+    )))
 }
 
 /// 处理流式重试的响应：解析 SSE 并按非流式结构合成 rawResponse，复用成功判定逻辑。
@@ -436,12 +418,12 @@ async fn handle_stream_response(
     test_model: &str,
     latency_ms: u128,
     is_anthropic: bool,
-) -> TestOutcome {
+) -> Result<TestOutcome, reqwest::Error> {
     let status_code = resp.status().as_u16();
     let hdrs = header_map_to_json(resp.headers());
 
     if !resp.status().is_success() {
-        let error_text = read_bounded_text(resp).await;
+        let error_text = read_bounded_text(resp).await?;
         let error_detail = parse_error_detail(&error_text);
         let friendly = if !error_detail.is_empty() {
             format!("HTTP {status_code}: {error_detail}")
@@ -456,14 +438,14 @@ async fn handle_stream_response(
                     .unwrap_or_else(|_| Value::String(error_text.chars().take(1000).collect())),
             )
         };
-        return TestOutcome::new(
+        return Ok(TestOutcome::new(
             TestResult::new("error", status_code, friendly, latency_ms, test_model, raw),
             true,
             hdrs,
-        );
+        ));
     }
 
-    let body = read_bounded_text(resp).await;
+    let body = read_bounded_text(resp).await?;
     let (content, has_thinking, stop_reason, usage) = parse_streamed_content(&body, is_anthropic);
     let raw = if is_anthropic {
         let mut raw = json!({
@@ -488,7 +470,7 @@ async fn handle_stream_response(
         raw
     };
 
-    TestOutcome::new(
+    Ok(TestOutcome::new(
         build_success_result(
             &content,
             has_thinking,
@@ -500,7 +482,7 @@ async fn handle_stream_response(
         ),
         true,
         hdrs,
-    )
+    ))
 }
 
 /// 成功响应的统一判定：含 OK 即正常；思考模型/被 max_tokens 截断视为连通正常；其余报空。
@@ -694,20 +676,25 @@ fn parse_streamed_content(body: &str, is_anthropic: bool) -> (String, bool, Stri
     (content, has_thinking, stop_reason, usage)
 }
 
-/// 将一个 usage 对象按键合并进累加 map（后到不覆盖前到，仅补充缺失字段）。
+/// 将一个 usage 对象按键合并进累加 map（跳过 Null，允许后续帧如 Anthropic message_delta 覆盖更新）。
 fn merge_usage(map: &mut serde_json::Map<String, Value>, value: &Value) {
     if let Some(obj) = value.as_object() {
         for (k, v) in obj {
-            map.entry(k.clone()).or_insert(v.clone());
+            if !v.is_null() {
+                map.insert(k.clone(), v.clone());
+            }
         }
     }
 }
 
 /// 判断上游错误是否表示“必须使用流式”，用于触发 stream=true 重试。
-/// 典型如 `{"detail":"Stream must be set to true"}`、`streaming is required` 等。
+/// 仅匹配独立词 `stream`/`streaming`/`streamed`，避免命中 `upstream`/`downstream`。
 fn looks_like_stream_required(text: &str) -> bool {
     let l = text.to_lowercase();
-    l.contains("stream")
+    let has_stream_word = l
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| matches!(w, "stream" | "streaming" | "streamed"));
+    has_stream_word
         && (l.contains("must")
             || l.contains("set to true")
             || l.contains("requir")
@@ -814,7 +801,7 @@ fn emit_request_log(
     let rp = channel_name.to_string();
     let ut = format!("{upstream_type:?}").to_lowercase();
     let path = format!("/admin/providers/{channel_name}/test");
-    let tu = test_url.to_string();
+    let tu = crate::proxy::sanitize_url(test_url);
     let rm = test_model.to_string();
     let urm = test_model.to_string();
     let fp = build_probe_body(test_model, starts_streaming).to_string();
@@ -928,4 +915,27 @@ fn extract_stop_reason(raw: &Value) -> Option<String> {
         .and_then(|c| c.get("finish_reason"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looks_like_stream_required_ignores_upstream_and_matches_real_stream_errors() {
+        assert!(!looks_like_stream_required("Upstream authentication is required"));
+        assert!(!looks_like_stream_required("upstream API key must be set"));
+        assert!(looks_like_stream_required(r#"{"detail":"Stream must be set to true"}"#));
+        assert!(looks_like_stream_required("streaming is required for this model"));
+    }
+
+    #[test]
+    fn merge_usage_overwrites_initial_output_tokens_with_final_delta() {
+        let mut map = serde_json::Map::new();
+        merge_usage(&mut map, &json!({"input_tokens": 100, "output_tokens": 1}));
+        merge_usage(&mut map, &json!({"output_tokens": 23, "cache_read_input_tokens": null}));
+        assert_eq!(map.get("input_tokens").and_then(|v| v.as_u64()), Some(100));
+        assert_eq!(map.get("output_tokens").and_then(|v| v.as_u64()), Some(23));
+        assert!(!map.contains_key("cache_read_input_tokens"));
+    }
 }

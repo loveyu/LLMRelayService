@@ -96,22 +96,37 @@ pub fn convert_responses_to_chat_request(body: &[u8]) -> Result<Vec<u8>, (u16, S
 }
 
 fn convert_input_to_messages(input: &Value) -> Result<Vec<Value>, (u16, String)> {
-    let items = match &input["input"] {
-        Value::String(s) => {
-            return Ok(vec![json!({"role": "user", "content": s})]);
-        }
-        Value::Array(arr) => arr,
-        _ => {
-            return Err((400, "input must be a string or array".into()));
-        }
-    };
-
     let mut messages: Vec<Value> = Vec::new();
 
-    for (i, item) in items.iter().enumerate() {
-        let prefix = format!("input[{}]", i);
-        if let Some(msg) = convert_input_item(item, &prefix)? {
-            messages.push(msg);
+    match &input["input"] {
+        Value::String(s) => {
+            messages.push(json!({"role": "user", "content": s}));
+        }
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                let prefix = format!("input[{}]", i);
+                if let Some(msg) = convert_input_item(item, &prefix)? {
+                    // Responses API 的并行工具调用表现为连续多条 function_call item；
+                    // 合并到同一条 assistant 消息的 tool_calls 数组以满足 Chat Completions 契约。
+                    let is_fc_msg = msg.get("role").and_then(|r| r.as_str()) == Some("assistant")
+                        && msg.get("content").is_none_or(Value::is_null)
+                        && msg.get("tool_calls").and_then(|t| t.as_array()).is_some();
+                    if is_fc_msg
+                        && let Some(last) = messages.last_mut()
+                        && last.get("role").and_then(|r| r.as_str()) == Some("assistant")
+                        && let Some(last_tcs) =
+                            last.get_mut("tool_calls").and_then(|t| t.as_array_mut())
+                        && let Some(new_tcs) = msg.get("tool_calls").and_then(|t| t.as_array())
+                    {
+                        last_tcs.extend(new_tcs.iter().cloned());
+                        continue;
+                    }
+                    messages.push(msg);
+                }
+            }
+        }
+        _ => {
+            return Err((400, "input must be a string or array".into()));
         }
     }
 
@@ -284,7 +299,7 @@ fn convert_content_parts(parts: &[Value], _prefix: &str) -> Value {
     for part in parts {
         if let Some(s) = part.as_str() {
             text_parts.push(s.to_string());
-            converted.push(Value::String(s.to_string()));
+            converted.push(json!({"type": "text", "text": s}));
             continue;
         }
 
@@ -304,7 +319,18 @@ fn convert_content_parts(parts: &[Value], _prefix: &str) -> Value {
             }
             "input_image" | "image_url" => {
                 if let Some(image_url) = part.get("image_url") {
-                    converted.push(json!({"type": "image_url", "image_url": image_url}));
+                    let normalized = match image_url {
+                        Value::String(url) => {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("url".to_string(), Value::String(url.clone()));
+                            if let Some(detail) = part.get("detail").and_then(|d| d.as_str()) {
+                                obj.insert("detail".to_string(), Value::String(detail.to_string()));
+                            }
+                            Value::Object(obj)
+                        }
+                        other => other.clone(),
+                    };
+                    converted.push(json!({"type": "image_url", "image_url": normalized}));
                 }
             }
             _ => {
@@ -501,7 +527,7 @@ fn convert_chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": usage.get("total_tokens").and_then(|v| v.as_u64())
-            .unwrap_or(input_tokens + output_tokens),
+            .unwrap_or_else(|| input_tokens.saturating_add(output_tokens)),
         "input_tokens_details": {
             "cached_tokens": detail(&["input_tokens_details", "prompt_tokens_details"], "cached_tokens"),
         },
@@ -509,6 +535,13 @@ fn convert_chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
             "reasoning_tokens": detail(&["output_tokens_details", "completion_tokens_details"], "reasoning_tokens"),
         },
     })
+}
+
+fn map_finish_reason_to_status(finish_reason: Option<&str>) -> &'static str {
+    match finish_reason {
+        Some("length") | Some("content_filter") => "incomplete",
+        _ => "completed",
+    }
 }
 
 /// Convert a non-streaming Chat Completions response to Responses API format.
@@ -519,17 +552,58 @@ pub fn convert_chat_to_responses(body: &[u8]) -> Result<Vec<u8>, (u16, String)> 
     let model = chat["model"].as_str().unwrap_or("");
     let choice = chat["choices"].as_array().and_then(|c| c.first()).unwrap_or(&Value::Null);
     let message = choice.get("message").unwrap_or(&Value::Null);
-    let _finish_reason = choice["finish_reason"].as_str().unwrap_or("stop");
+    let finish_reason = choice["finish_reason"].as_str();
+    let status = map_finish_reason_to_status(finish_reason);
     let usage = convert_chat_usage_to_responses_usage(chat.get("usage"));
 
-    let output_text = message["content"].as_str().unwrap_or("");
-    let output = vec![json!({
-        "type": "message",
-        "id": format!("msg_{}", uuid::Uuid::new_v4()),
-        "status": "completed",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": output_text, "annotations": []}],
-    })];
+    let mut output: Vec<Value> = Vec::new();
+    let raw_content = message["content"].as_str().unwrap_or("");
+    let (tagged_think, cleaned_text) = split_think_tags(raw_content);
+    let explicit_reasoning = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let has_reasoning = !explicit_reasoning.is_empty() || !tagged_think.is_empty();
+    if has_reasoning {
+        output.push(json!({
+            "type": "reasoning",
+            "id": format!("rs_{}", uuid::Uuid::new_v4()),
+            "status": "completed",
+            "summary": [],
+        }));
+    }
+
+    let tool_calls = message.get("tool_calls").and_then(|v| v.as_array());
+    if !cleaned_text.is_empty() || tool_calls.is_none_or(|t| t.is_empty()) {
+        output.push(json!({
+            "type": "message",
+            "id": format!("msg_{}", uuid::Uuid::new_v4()),
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": cleaned_text, "annotations": []}],
+        }));
+    }
+
+    if let Some(tcs) = tool_calls {
+        for (idx, tc) in tcs.iter().enumerate() {
+            let call_id = tc["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("call_{idx}"));
+            let name = tc["function"]["name"].as_str().unwrap_or("");
+            let arguments = normalize_arguments(&tc["function"]["arguments"]);
+            output.push(json!({
+                "id": format!("fc_{call_id}"),
+                "type": "function_call",
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+                "status": "completed",
+            }));
+        }
+    }
 
     let response = json!({
         "id": format!("resp_{}", uuid::Uuid::new_v4()),
@@ -538,7 +612,7 @@ pub fn convert_chat_to_responses(body: &[u8]) -> Result<Vec<u8>, (u16, String)> 
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
-        "status": "completed",
+        "status": status,
         "model": model,
         "output": output,
         "usage": usage,
@@ -547,401 +621,302 @@ pub fn convert_chat_to_responses(body: &[u8]) -> Result<Vec<u8>, (u16, String)> 
     serde_json::to_vec(&response).map_err(|e| (500, format!("Serialization error: {e}")))
 }
 
+const MAX_SSE_BUF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACCUMULATED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const DOUBLE_END_THINK_TAG: &str = "<｜end▁of▁thinking｜><｜end▁of▁thinking｜>";
+const SINGLE_END_THINK_TAG: &str = "<｜end▁of▁thinking｜>";
+
+#[derive(Debug, Clone)]
+struct ActiveToolCall {
+    output_index: usize,
+    item_id: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+    done_emitted: bool,
+}
+
 /// SSE event state machine for converting Chat Completions SSE to Responses API SSE.
 pub struct ChatSseToResponsesSse {
     response_id: String,
     msg_id: String,
+    reasoning_id: String,
     model: String,
     started: bool,
-    text_started: bool,
-    thinking_started: bool,
-    /// message item 的 added/content_part.added 事件只发一次;文本与 tool_calls
-    /// 交错时后续 flush 只继续发 delta/done,避免重复的同 id item 事件。
-    message_started: bool,
-    /// `response.completed` 是 Responses SSE 的终结事件,全流只能发一次。
-    /// 中转上游(kiro/astream 等)常在流尾发多个带 finish_reason 的 chunk,
-    /// 再叠加流结束时的兜底补发,没有该标志就会产生重复的 completed 事件,
-    /// 导致客户端(codex)在第一个 completed 后正常关闭连接却被记为 499。
+    next_output_index: usize,
+    reasoning_output_index: Option<usize>,
+    reasoning_done_emitted: bool,
+    message_output_index: Option<usize>,
+    message_done_emitted: bool,
+    /// `response.completed` 是 Responses SSE 的终结事件，全流只能发一次。
     completed_sent: bool,
-    /// 全量思考文本(<think> 标签内容),供 completed.output 的 reasoning item。
+    /// 收到 finish_reason 但当时尚无 usage 时暂存状态，待后续 include_usage 尾包 / [DONE] / finish() 时发 completed。
+    finish_reason: Option<String>,
+    last_usage: Option<Value>,
     thinking_text: String,
-    /// 全量正文文本(跨多次 flush 累积),供 completed.output 的 message item。
     message_text: String,
-    /// function_call items(按 call_id 去重,多 chunk 时后到覆盖),供
-    /// completed.output 汇总。
-    function_calls: std::collections::BTreeMap<String, Value>,
-    #[expect(dead_code)]
-    in_think_tag: bool,
-    #[expect(dead_code)]
-    pending_text: String,
+    /// 仅保留不足完整思考结束标签长度的尾部切片，用于实时流式输出同时剥离跨分片思考结束标签。
+    pending_content_tail: String,
+    /// 按 Chat Completions `tool_calls[].index` 追踪流式工具调用分片。
+    tool_calls: std::collections::BTreeMap<u64, ActiveToolCall>,
     buf: Vec<u8>,
-    delta_buf: Vec<u8>,
 }
 
 impl ChatSseToResponsesSse {
     pub fn new(model: &str) -> Self {
+        let suffix = uuid::Uuid::new_v4().to_string();
         Self {
-            response_id: format!("resp_{}", uuid::Uuid::new_v4()),
-            msg_id: format!("msg_{}", uuid::Uuid::new_v4()),
+            response_id: format!("resp_{suffix}"),
+            msg_id: format!("msg_{suffix}"),
+            reasoning_id: format!("rs_{suffix}"),
             model: model.to_string(),
             started: false,
-            text_started: false,
-            thinking_started: false,
-            message_started: false,
+            next_output_index: 0,
+            reasoning_output_index: None,
+            reasoning_done_emitted: false,
+            message_output_index: None,
+            message_done_emitted: false,
             completed_sent: false,
+            finish_reason: None,
+            last_usage: None,
             thinking_text: String::new(),
             message_text: String::new(),
-            function_calls: std::collections::BTreeMap::new(),
-            in_think_tag: false,
-            pending_text: String::new(),
+            pending_content_tail: String::new(),
+            tool_calls: std::collections::BTreeMap::new(),
             buf: Vec::new(),
-            delta_buf: Vec::new(),
         }
     }
 
-    /// Feed raw bytes. Returns Vec of SSE event strings ready to send.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
-        const MAX_SSE_BUF_BYTES: usize = 4 * 1024 * 1024;
-        let mut events = Vec::new();
-        self.buf.extend_from_slice(chunk);
-
-        loop {
-            // 同时支持 LF (\n\n) 与 CRLF (\r\n\r\n) SSE 事件分隔符，防止 CRLF 流无限缓冲 OOM
-            let lf_pos = self.buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2usize));
-            let crlf_pos = self.buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (i, 4usize));
-            let Some((idx, sep_len)) = (match (lf_pos, crlf_pos) {
-                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }) else {
-                if self.buf.len() > MAX_SSE_BUF_BYTES {
-                    let drop_len = self.buf.len() - MAX_SSE_BUF_BYTES;
-                    self.buf.drain(..drop_len);
-                }
-                break;
-            };
-            let sse_block = self.buf[..idx + sep_len].to_vec();
-            self.buf.drain(..idx + sep_len);
-
-            let text = match std::str::from_utf8(&sse_block) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-
-            if text.starts_with("data: [DONE]") || text.trim().is_empty() {
-                continue;
-            }
-
-            let data = text.trim_start_matches("data: ").trim();
-            let parsed: Value = match serde_json::from_str(data) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            let choice = match parsed["choices"].as_array().and_then(|c| c.first()) {
-                Some(c) => c,
-                None => continue,
-            };
-
-            let delta = match choice.get("delta") {
-                Some(d) => d,
-                None => continue,
-            };
-
-            let finish_reason = choice["finish_reason"].as_str();
-
-            // Start event
-            if !self.started {
-                self.started = true;
-                events.push(format!(
-                    "event: response.created\ndata: {}\n\n",
-                    json!({
-                        "type": "response.created",
-                        "response": {
-                            "id": self.response_id,
-                            "object": "response",
-                            "status": "in_progress",
-                            "model": self.model,
-                            "output": [],
-                        }
-                    })
-                ));
-            }
-
-            // Collect text delta
-            // 收到非空 content 即标记 text_started,否则 finish/tool_call 触发的
-            // flush 因 text_started 恒为 false 永远不会执行,正文全部滞留丢失。
-            if let Some(content) = delta.get("content").and_then(|v| v.as_str())
-                && !content.is_empty()
-            {
-                self.text_started = true;
-                self.delta_buf.extend_from_slice(content.as_bytes());
-            }
-
-            // Tool calls
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array())
-                && !tool_calls.is_empty()
-            {
-                if self.text_started {
-                    self.flush_text_to_output(&mut events);
-                }
-                self.thinking_started = false;
-                for tc in tool_calls {
-                    let index = tc["index"].as_u64().unwrap_or(0);
-                    let id = tc["id"].as_str().unwrap_or("");
-                    let func_name = tc["function"]["name"].as_str().unwrap_or("");
-                    let func_args = tc["function"]["arguments"].as_str().unwrap_or("");
-                    events.push(format!(
-                        "event: response.output_item.added\ndata: {}\n\n",
-                        json!({
-                            "type": "response.output_item.added",
-                            "output_index": index,
-                            "item": {
-                                "id": format!("fc_{}", id),
-                                "type": "function_call",
-                                "call_id": id,
-                                "name": func_name,
-                                "arguments": func_args,
-                                "status": "completed",
-                            },
-                            "response_id": self.response_id,
-                        })
-                    ));
-                    // completed.output 汇总用(多 chunk 增量时按 call_id 覆盖)
-                    self.function_calls.insert(
-                        id.to_string(),
-                        json!({
-                            "id": format!("fc_{}", id),
-                            "type": "function_call",
-                            "call_id": id,
-                            "name": func_name,
-                            "arguments": func_args,
-                            "status": "completed",
-                        }),
-                    );
-                }
-            }
-
-            // Flush on finish
-            if finish_reason.is_some() {
-                // 只有第一个 finish chunk 产生 completed;中转上游可能在流尾
-                // 重复下发带 finish_reason 的 chunk,后续的一律忽略。
-                if !self.completed_sent {
-                    self.completed_sent = true;
-                    if self.text_started {
-                        self.flush_text_to_output(&mut events);
-                    }
-                    // usage 必须转成 Responses 规范字段(input_tokens/output_tokens):
-                    // codex 等客户端对 completed 事件的 usage 强类型解析,
-                    // 直接透传 chat 格式(prompt_tokens)会解析失败断流。
-                    let usage = convert_chat_usage_to_responses_usage(parsed.get("usage"));
-                    let output = self.build_output_items();
-                    events.push(format!(
-                        "event: response.completed\ndata: {}\n\n",
-                        json!({
-                            "type": "response.completed",
-                            "response": {
-                                "id": self.response_id,
-                                "object": "response",
-                                "status": "completed",
-                                "model": self.model,
-                                "output": output,
-                                "usage": usage,
-                            }
-                        })
-                    ));
-                }
-            }
+    fn ensure_started(&mut self, events: &mut Vec<String>) {
+        if self.started {
+            return;
         }
-
-        events
+        self.started = true;
+        events.push(format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({
+                "type": "response.created",
+                "response": {
+                    "id": self.response_id,
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": self.model,
+                    "output": [],
+                }
+            })
+        ));
     }
 
-    fn flush_text_to_output(&mut self, events: &mut Vec<String>) {
-        let text = String::from_utf8_lossy(&self.delta_buf).into_owned();
-
-        // Parse think tags
-        let (think_text, output_text) = split_think_tags(&text);
-
-        if !think_text.is_empty() {
-            if !self.thinking_started {
-                self.thinking_started = true;
+    fn emit_reasoning_delta(&mut self, delta: &str, events: &mut Vec<String>) {
+        if delta.is_empty() {
+            return;
+        }
+        self.ensure_started(events);
+        let output_index = match self.reasoning_output_index {
+            Some(idx) => idx,
+            None => {
+                let idx = self.next_output_index;
+                self.next_output_index += 1;
+                self.reasoning_output_index = Some(idx);
                 events.push(format!(
                     "event: response.output_item.added\ndata: {}\n\n",
                     json!({
                         "type": "response.output_item.added",
-                        "output_index": 1,
+                        "output_index": idx,
                         "item": {
-                            "id": format!("rs_{}", self.msg_id),
+                            "id": self.reasoning_id,
                             "type": "reasoning",
                             "status": "in_progress",
                         },
                         "response_id": self.response_id,
                     })
                 ));
+                idx
             }
-            events.push(format!(
-                "event: response.reasoning_text.delta\ndata: {}\n\n",
-                json!({
-                    "type": "response.reasoning_text.delta",
-                    "item_id": format!("rs_{}", self.msg_id),
-                    "delta": think_text,
-                    "output_index": 1,
-                    "response_id": self.response_id,
-                })
-            ));
+        };
+        events.push(format!(
+            "event: response.reasoning_text.delta\ndata: {}\n\n",
+            json!({
+                "type": "response.reasoning_text.delta",
+                "item_id": self.reasoning_id,
+                "delta": delta,
+                "output_index": output_index,
+                "response_id": self.response_id,
+            })
+        ));
+        push_bounded(&mut self.thinking_text, delta, MAX_ACCUMULATED_TEXT_BYTES);
+    }
+
+    fn close_reasoning_if_open(&mut self, events: &mut Vec<String>) {
+        if let Some(output_index) = self.reasoning_output_index
+            && !self.reasoning_done_emitted
+        {
+            self.reasoning_done_emitted = true;
             events.push(format!(
                 "event: response.reasoning_text.done\ndata: {}\n\n",
                 json!({
                     "type": "response.reasoning_text.done",
-                    "item_id": format!("rs_{}", self.msg_id),
-                    "output_index": 1,
+                    "item_id": self.reasoning_id,
+                    "output_index": output_index,
                     "response_id": self.response_id,
                 })
             ));
-            // 累积全量思考文本,completed.output 的 reasoning item 需要
-            self.thinking_text.push_str(&think_text);
-        }
-
-        // message item 的 added 系列事件只发一次:文本与 tool_calls 交错时
-        // 后续 flush 只继续发 delta/done,避免重复的同 id message item。
-        if !self.message_started {
-            self.message_started = true;
             events.push(format!(
-                "event: response.output_item.added\ndata: {}\n\n",
+                "event: response.output_item.done\ndata: {}\n\n",
                 json!({
-                    "type": "response.output_item.added",
-                    "output_index": 0,
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
                     "item": {
-                        "id": self.msg_id,
-                        "type": "message",
-                        "status": "in_progress",
-                        "role": "assistant",
-                        "content": [],
-                    },
-                    "response_id": self.response_id,
-                })
-            ));
-            events.push(format!(
-                "event: response.content_part.added\ndata: {}\n\n",
-                json!({
-                    "type": "response.content_part.added",
-                    "item_id": self.msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "part": {
-                        "type": "output_text",
-                        "text": "",
-                        "annotations": [],
+                        "id": self.reasoning_id,
+                        "type": "reasoning",
+                        "status": "completed",
+                        "summary": [],
                     },
                     "response_id": self.response_id,
                 })
             ));
         }
-
-        if !output_text.is_empty() {
-            events.push(format!(
-                "event: response.output_text.delta\ndata: {}\n\n",
-                json!({
-                    "type": "response.output_text.delta",
-                    "item_id": self.msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": output_text,
-                    "response_id": self.response_id,
-                })
-            ));
-            // 累积全量正文,completed.output 的 message item 需要
-            self.message_text.push_str(&output_text);
-        }
-
-        events.push(format!(
-            "event: response.output_text.done\ndata: {}\n\n",
-            json!({
-                "type": "response.output_text.done",
-                "item_id": self.msg_id,
-                "output_index": 0,
-                "content_index": 0,
-                "text": output_text,
-                "response_id": self.response_id,
-            })
-        ));
-        events.push(format!(
-            "event: response.content_part.done\ndata: {}\n\n",
-            json!({
-                "type": "response.content_part.done",
-                "item_id": self.msg_id,
-                "output_index": 0,
-                "content_index": 0,
-                "response_id": self.response_id,
-            })
-        ));
-
-        self.delta_buf.clear();
-        self.text_started = true;
     }
 
-    /// 汇总 completed 事件的 response.output:reasoning(若有)→ message(若有
-    /// 正文)→ function_calls(按插入顺序)。codex 等客户端以 completed.output
-    /// 为最终内容依据,缺失该数组会被当成空响应("不可用")。
-    fn build_output_items(&self) -> Vec<Value> {
-        let mut output = Vec::new();
-        if !self.thinking_text.is_empty() {
-            output.push(json!({
-                "id": format!("rs_{}", self.msg_id),
-                "type": "reasoning",
-                "status": "completed",
-                "summary": [],
-            }));
+    fn emit_text_delta(&mut self, delta: &str, events: &mut Vec<String>) {
+        if delta.is_empty() {
+            return;
         }
-        if self.text_started || !self.message_text.is_empty() {
-            output.push(json!({
-                "id": self.msg_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": self.message_text,
-                    "annotations": [],
-                }],
-            }));
-        }
-        output.extend(self.function_calls.values().cloned());
-        output
-    }
-
-    /// Flush any remaining data and emit completion events
-    pub fn finish(&mut self) -> Vec<String> {
-        let mut events = Vec::new();
-        // 残留文本(异常截断)先作为最后一段 delta 发出并累积,再统一走
-        // completed 补发 —— 提前 return 会让客户端永远收不到终结事件。
-        if self.text_started && !self.delta_buf.is_empty() {
-            let output_text = String::from_utf8_lossy(&self.delta_buf).into_owned();
-            let clean = strip_think_tags(&output_text);
-            if !clean.is_empty() {
+        self.ensure_started(events);
+        self.close_reasoning_if_open(events);
+        let output_index = match self.message_output_index {
+            Some(idx) => idx,
+            None => {
+                let idx = self.next_output_index;
+                self.next_output_index += 1;
+                self.message_output_index = Some(idx);
                 events.push(format!(
-                    "event: response.output_text.delta\ndata: {}\n\n",
+                    "event: response.output_item.added\ndata: {}\n\n",
                     json!({
-                        "type": "response.output_text.delta",
-                        "item_id": self.msg_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "delta": clean,
+                        "type": "response.output_item.added",
+                        "output_index": idx,
+                        "item": {
+                            "id": self.msg_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        },
                         "response_id": self.response_id,
                     })
                 ));
-                self.message_text.push_str(&clean);
+                events.push(format!(
+                    "event: response.content_part.added\ndata: {}\n\n",
+                    json!({
+                        "type": "response.content_part.added",
+                        "item_id": self.msg_id,
+                        "output_index": idx,
+                        "content_index": 0,
+                        "part": {
+                            "type": "output_text",
+                            "text": "",
+                            "annotations": [],
+                        },
+                        "response_id": self.response_id,
+                    })
+                ));
+                idx
             }
+        };
+        events.push(format!(
+            "event: response.output_text.delta\ndata: {}\n\n",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": self.msg_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "delta": delta,
+                "response_id": self.response_id,
+            })
+        ));
+        push_bounded(&mut self.message_text, delta, MAX_ACCUMULATED_TEXT_BYTES);
+    }
+
+    /// 增量送入 `delta.content`：使用有界短尾缓冲检测并剥离 `<｜end▁of▁thinking｜>` 标记，
+    /// 其余字符立即实时输出为 `response.output_text.delta`，不囤积整段正文。
+    fn push_content_chunk(&mut self, chunk: &str, events: &mut Vec<String>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending_content_tail.push_str(chunk);
+        self.drain_content_tail(false, events);
+    }
+
+    fn drain_content_tail(&mut self, flush_all: bool, events: &mut Vec<String>) {
+        loop {
+            if let Some(pos) = self.pending_content_tail.find(DOUBLE_END_THINK_TAG) {
+                let before = self.pending_content_tail[..pos].to_string();
+                let after_start = pos + DOUBLE_END_THINK_TAG.len();
+                self.pending_content_tail.drain(..after_start);
+                self.emit_text_delta(&before, events);
+                continue;
+            }
+            if let Some(pos) = self.pending_content_tail.find(SINGLE_END_THINK_TAG) {
+                let after_start = pos + SINGLE_END_THINK_TAG.len();
+                if !flush_all && after_start == self.pending_content_tail.len() {
+                    if pos > 0 {
+                        let before = self.pending_content_tail[..pos].to_string();
+                        self.pending_content_tail.drain(..pos);
+                        self.emit_text_delta(&before, events);
+                    }
+                    return;
+                }
+                let before = self.pending_content_tail[..pos].to_string();
+                self.pending_content_tail.drain(..after_start);
+                self.emit_text_delta(&before, events);
+                continue;
+            }
+            break;
+        }
+
+        if flush_all {
+            if !self.pending_content_tail.is_empty() {
+                let rest = std::mem::take(&mut self.pending_content_tail);
+                self.emit_text_delta(&rest, events);
+            }
+            return;
+        }
+
+        // 仅当末尾存在可能构成 `<｜end▁of▁thinking｜>` 前缀的 `<` 时才暂留尾部，
+        // 常规文本 0 字节延迟实时输出为 response.output_text.delta。
+        let max_prefix = SINGLE_END_THINK_TAG.len().saturating_sub(1);
+        let safe_end = match self.pending_content_tail.rfind('<') {
+            Some(lt_pos) if self.pending_content_tail.len() - lt_pos <= max_prefix => {
+                let suffix = &self.pending_content_tail[lt_pos..];
+                if SINGLE_END_THINK_TAG.starts_with(suffix) {
+                    lt_pos
+                } else {
+                    self.pending_content_tail.len()
+                }
+            }
+            _ => self.pending_content_tail.len(),
+        };
+        if safe_end > 0 {
+            let emit = self.pending_content_tail[..safe_end].to_string();
+            self.pending_content_tail.drain(..safe_end);
+            self.emit_text_delta(&emit, events);
+        }
+    }
+
+    fn close_message_if_open(&mut self, events: &mut Vec<String>) {
+        self.drain_content_tail(true, events);
+        if let Some(output_index) = self.message_output_index
+            && !self.message_done_emitted
+        {
+            self.message_done_emitted = true;
             events.push(format!(
                 "event: response.output_text.done\ndata: {}\n\n",
                 json!({
                     "type": "response.output_text.done",
                     "item_id": self.msg_id,
-                    "output_index": 0,
+                    "output_index": output_index,
                     "content_index": 0,
-                    "text": clean,
+                    "text": self.message_text,
                     "response_id": self.response_id,
                 })
             ));
@@ -950,39 +925,161 @@ impl ChatSseToResponsesSse {
                 json!({
                     "type": "response.content_part.done",
                     "item_id": self.msg_id,
-                    "output_index": 0,
+                    "output_index": output_index,
                     "content_index": 0,
+                    "part": {
+                        "type": "output_text",
+                        "text": self.message_text,
+                        "annotations": [],
+                    },
                     "response_id": self.response_id,
                 })
             ));
-            self.delta_buf.clear();
-        }
-
-        if !self.started {
-            self.started = true;
             events.push(format!(
-                "event: response.created\ndata: {}\n\n",
+                "event: response.output_item.done\ndata: {}\n\n",
                 json!({
-                    "type": "response.created",
-                    "response": {
-                        "id": self.response_id,
-                        "object": "response",
-                        "status": "in_progress",
-                        "model": self.model,
-                        "output": [],
-                    }
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": {
+                        "id": self.msg_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": self.message_text,
+                            "annotations": [],
+                        }],
+                    },
+                    "response_id": self.response_id,
                 })
             ));
         }
-        // 兜底补发:仅当流中从未出现 finish_reason chunk(异常截断)时才补一个
-        // completed;正常结束(或已经补过)则不再发,避免重复的终结事件。
+    }
+
+    fn handle_tool_call_delta(&mut self, tc: &Value, events: &mut Vec<String>) {
+        self.ensure_started(events);
+        self.close_reasoning_if_open(events);
+        self.close_message_if_open(events);
+
+        let tc_index = tc["index"].as_u64().unwrap_or(0);
+        let id_delta = tc["id"].as_str().unwrap_or("");
+        let name_delta = tc["function"]["name"].as_str().unwrap_or("");
+        let args_delta = tc["function"]["arguments"].as_str().unwrap_or("");
+
+        if !self.tool_calls.contains_key(&tc_index) {
+            let output_index = self.next_output_index;
+            self.next_output_index += 1;
+            let call_id = if id_delta.is_empty() {
+                format!("call_{}_{}", tc_index, uuid::Uuid::new_v4().simple())
+            } else {
+                id_delta.to_string()
+            };
+            let item_id = format!("fc_{call_id}");
+            let name = name_delta.to_string();
+            events.push(format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": output_index,
+                    "item": {
+                        "id": item_id,
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": "",
+                        "status": "in_progress",
+                    },
+                    "response_id": self.response_id,
+                })
+            ));
+            self.tool_calls.insert(
+                tc_index,
+                ActiveToolCall {
+                    output_index,
+                    item_id,
+                    call_id,
+                    name,
+                    arguments: String::new(),
+                    done_emitted: false,
+                },
+            );
+        }
+
+        if let Some(active) = self.tool_calls.get_mut(&tc_index) {
+            if !id_delta.is_empty()
+                && active.call_id.starts_with("call_")
+                && active.call_id != id_delta
+            {
+                active.call_id = id_delta.to_string();
+                active.item_id = format!("fc_{id_delta}");
+            }
+            if !name_delta.is_empty() && active.name.is_empty() {
+                active.name = name_delta.to_string();
+            }
+            if !args_delta.is_empty() {
+                push_bounded(&mut active.arguments, args_delta, MAX_ACCUMULATED_TEXT_BYTES);
+                events.push(format!(
+                    "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                    json!({
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": active.item_id,
+                        "output_index": active.output_index,
+                        "delta": args_delta,
+                        "response_id": self.response_id,
+                    })
+                ));
+            }
+        }
+    }
+
+    fn close_tool_calls_if_open(&mut self, events: &mut Vec<String>) {
+        for active in self.tool_calls.values_mut() {
+            if active.done_emitted {
+                continue;
+            }
+            active.done_emitted = true;
+            events.push(format!(
+                "event: response.function_call_arguments.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": active.item_id,
+                    "output_index": active.output_index,
+                    "arguments": active.arguments,
+                    "response_id": self.response_id,
+                })
+            ));
+            events.push(format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": active.output_index,
+                    "item": {
+                        "id": active.item_id,
+                        "type": "function_call",
+                        "call_id": active.call_id,
+                        "name": active.name,
+                        "arguments": active.arguments,
+                        "status": "completed",
+                    },
+                    "response_id": self.response_id,
+                })
+            ));
+        }
+    }
+
+    fn emit_completed(&mut self, events: &mut Vec<String>) {
         if self.completed_sent {
-            return events;
+            return;
         }
         self.completed_sent = true;
-        // 兜底场景拿不到 usage,给全 0 对象保证字段齐全(客户端强类型解析
-        // 要求 input_tokens 存在,null 同样会解析失败)。
-        let usage = convert_chat_usage_to_responses_usage(None);
+        self.ensure_started(events);
+        self.close_reasoning_if_open(events);
+        self.close_message_if_open(events);
+        self.close_tool_calls_if_open(events);
+
+        let usage = convert_chat_usage_to_responses_usage(self.last_usage.as_ref());
+        let status = map_finish_reason_to_status(self.finish_reason.as_deref());
         let output = self.build_output_items();
         events.push(format!(
             "event: response.completed\ndata: {}\n\n",
@@ -991,24 +1088,212 @@ impl ChatSseToResponsesSse {
                 "response": {
                     "id": self.response_id,
                     "object": "response",
-                    "status": "completed",
+                    "status": status,
                     "model": self.model,
                     "output": output,
                     "usage": usage,
                 }
             })
         ));
+    }
+
+    fn process_sse_block(&mut self, block_str: &str, events: &mut Vec<String>) {
+        // 按行提取所有 `data:` 载荷（兼容 `data: ` 与无空格 `data:`，忽略 `event:`/`id:`/`:` 注释行）
+        let mut data_lines: Vec<&str> = Vec::new();
+        for raw_line in block_str.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if let Some(rest) = line.strip_prefix("data:") {
+                let payload = rest.strip_prefix(' ').unwrap_or(rest);
+                data_lines.push(payload);
+            }
+        }
+        if data_lines.is_empty() {
+            return;
+        }
+        let data = data_lines.join("\n");
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "[DONE]" {
+            self.emit_completed(events);
+            return;
+        }
+
+        let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+
+        // 先于 `choices` 判空提取 usage，兼容 OpenAI `stream_options.include_usage` 尾包（choices: []）
+        let has_usage_in_chunk = parsed.get("usage").is_some_and(|u| !u.is_null());
+        if has_usage_in_chunk {
+            self.last_usage = parsed.get("usage").cloned();
+        }
+
+        let Some(choice) = parsed["choices"].as_array().and_then(|c| c.first()) else {
+            if self.finish_reason.is_some() && has_usage_in_chunk {
+                self.emit_completed(events);
+            }
+            return;
+        };
+
+        if let Some(delta) = choice.get("delta") {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|v| v.as_str())
+                && !reasoning.is_empty()
+            {
+                self.emit_reasoning_delta(reasoning, events);
+            }
+
+            if let Some(content) = delta.get("content").and_then(|v| v.as_str())
+                && !content.is_empty()
+            {
+                self.push_content_chunk(content, events);
+            }
+
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tool_calls {
+                    self.handle_tool_call_delta(tc, events);
+                }
+            }
+        }
+
+        if let Some(fr) = choice["finish_reason"].as_str() {
+            if self.finish_reason.is_none() {
+                self.finish_reason = Some(fr.to_string());
+            }
+            self.close_reasoning_if_open(events);
+            self.close_message_if_open(events);
+            self.close_tool_calls_if_open(events);
+            // 若当前帧已带 usage 则立即发射 completed；否则等待后续 include_usage 尾包或 [DONE]/finish()
+            if has_usage_in_chunk {
+                self.emit_completed(events);
+            }
+        }
+    }
+
+    /// Feed raw bytes. Returns Vec of SSE event strings ready to send.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        let mut events = Vec::new();
+        self.buf.extend_from_slice(chunk);
+
+        let mut offset = 0usize;
+        while offset < self.buf.len() {
+            let slice = &self.buf[offset..];
+            let lf_pos = slice.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2usize));
+            let crlf_pos = slice.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (i, 4usize));
+            let Some((rel_idx, sep_len)) = (match (lf_pos, crlf_pos) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }) else {
+                break;
+            };
+            let block_end = offset + rel_idx;
+            let block_bytes = self.buf[offset..block_end].to_vec();
+            offset = block_end + sep_len;
+            if let Ok(block_str) = std::str::from_utf8(&block_bytes) {
+                self.process_sse_block(block_str, &mut events);
+            }
+        }
+
+        if offset > 0 {
+            self.buf.drain(..offset);
+        }
+        // 单帧超 4MB 未见分隔符时直接丢弃，避免每来 1KB 触发 4MB memmove 风暴
+        if self.buf.len() > MAX_SSE_BUF_BYTES {
+            self.buf.clear();
+        }
+
+        events
+    }
+
+    /// 汇总 completed 事件的 response.output，按 output_index 递增顺序排列。
+    fn build_output_items(&self) -> Vec<Value> {
+        let mut keyed: Vec<(usize, Value)> = Vec::new();
+        if let Some(idx) = self.reasoning_output_index {
+            keyed.push((
+                idx,
+                json!({
+                    "id": self.reasoning_id,
+                    "type": "reasoning",
+                    "status": "completed",
+                    "summary": [],
+                }),
+            ));
+        }
+        if let Some(idx) = self.message_output_index {
+            keyed.push((
+                idx,
+                json!({
+                    "id": self.msg_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": self.message_text,
+                        "annotations": [],
+                    }],
+                }),
+            ));
+        }
+        for active in self.tool_calls.values() {
+            keyed.push((
+                active.output_index,
+                json!({
+                    "id": active.item_id,
+                    "type": "function_call",
+                    "call_id": active.call_id,
+                    "name": active.name,
+                    "arguments": active.arguments,
+                    "status": "completed",
+                }),
+            ));
+        }
+        keyed.sort_by_key(|(idx, _)| *idx);
+        keyed.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// Flush any remaining buffered SSE block and emit completion events.
+    pub fn finish(&mut self) -> Vec<String> {
+        let mut events = Vec::new();
+        if !self.buf.is_empty() {
+            let tail = std::mem::take(&mut self.buf);
+            if let Ok(block_str) = std::str::from_utf8(&tail) {
+                self.process_sse_block(block_str, &mut events);
+            }
+        }
+        self.emit_completed(&mut events);
         events
     }
 }
 
+fn push_bounded(dst: &mut String, src: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(dst.len());
+    if remaining == 0 {
+        return;
+    }
+    if src.len() <= remaining {
+        dst.push_str(src);
+    } else {
+        let end = src.floor_char_boundary(remaining);
+        dst.push_str(&src[..end]);
+    }
+}
+
 fn split_think_tags(text: &str) -> (String, String) {
-    if let Some(start) = text.find("<｜end▁of▁thinking｜><｜end▁of▁thinking｜>") {
-        let (before, after) = text.split_at(start);
+    if let Some(start) = text.find(DOUBLE_END_THINK_TAG) {
+        let before = &text[..start];
+        let after = &text[start + DOUBLE_END_THINK_TAG.len()..];
         (before.to_string(), after.to_string())
-    } else if let Some(start) = text.find("<｜end▁of▁thinking｜>") {
-        let (before, after) = text.split_at(start);
-        if let Some(stripped) = before.strip_suffix(" ") {
+    } else if let Some(start) = text.find(SINGLE_END_THINK_TAG) {
+        let before = &text[..start];
+        let after = &text[start + SINGLE_END_THINK_TAG.len()..];
+        if let Some(stripped) = before.strip_suffix(' ') {
             (stripped.to_string(), after.to_string())
         } else {
             (before.to_string(), after.to_string())
@@ -1016,11 +1301,6 @@ fn split_think_tags(text: &str) -> (String, String) {
     } else {
         (String::new(), text.to_string())
     }
-}
-
-fn strip_think_tags(text: &str) -> String {
-    let (_, out) = split_think_tags(text);
-    out
 }
 
 #[cfg(test)]
@@ -1193,9 +1473,10 @@ mod tests {
             )
         };
 
-        let _ = converter.feed(chunk("你好，", Value::Null).as_bytes());
-        let _ = converter.feed(chunk("世界", Value::Null).as_bytes());
-        let events = converter.feed(chunk("", json!("stop")).as_bytes());
+        let mut events = converter.feed(chunk("你好，", Value::Null).as_bytes());
+        events.extend(converter.feed(chunk("世界", Value::Null).as_bytes()));
+        events.extend(converter.feed(chunk("", json!("stop")).as_bytes()));
+        events.extend(converter.finish());
 
         // message item 事件序列(added + delta + done)
         assert!(
@@ -1256,8 +1537,8 @@ mod tests {
             })
         );
 
-        let _ = converter.feed(text_chunk.as_bytes());
-        let events = converter.feed(tool_chunk.as_bytes());
+        let mut events = converter.feed(text_chunk.as_bytes());
+        events.extend(converter.feed(tool_chunk.as_bytes()));
 
         let message_added = events
             .iter()
@@ -1312,7 +1593,7 @@ mod tests {
     fn chat_sse_completed_usage_falls_back_to_zeroed_object() {
         let mut converter = ChatSseToResponsesSse::new("gpt-5.6-sol");
 
-        let events = converter.feed(
+        let mut events = converter.feed(
             format!(
                 "data: {}\n\n",
                 json!({
@@ -1326,6 +1607,7 @@ mod tests {
             )
             .as_bytes(),
         );
+        events.extend(converter.finish());
 
         let completed =
             events.iter().find(|e| e.contains("response.completed")).expect("completed event");
@@ -1336,7 +1618,7 @@ mod tests {
     #[test]
     fn chat_sse_handles_crlf_delimiters() {
         let mut converter = ChatSseToResponsesSse::new("gpt-5");
-        let events = converter.feed(
+        let mut events = converter.feed(
             format!(
                 "data: {}\r\n\r\ndata: {}\r\n\r\n",
                 json!({"choices": [{"delta": {"content": "hello"}, "finish_reason": null}]}),
@@ -1344,9 +1626,143 @@ mod tests {
             )
             .as_bytes(),
         );
+        events.extend(converter.finish());
         assert!(
             events.iter().any(|e| e.contains("response.output_text.delta") && e.contains("hello"))
         );
         assert!(events.iter().any(|e| e.contains("response.completed")));
+    }
+
+    #[test]
+    fn chat_sse_streams_tool_calls_incrementally_without_corrupting_arguments() {
+        let mut converter = ChatSseToResponsesSse::new("gpt-5");
+        let mut all = Vec::new();
+        all.extend(
+            converter.feed(
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"content": "checking..."}, "finish_reason": null}]})
+                )
+                .as_bytes(),
+            ),
+        );
+        // 流式文本在未到 finish 前就应立刻发出 delta（不再退化为全量缓冲）
+        assert!(
+            all.iter()
+                .any(|e| e.contains("response.output_text.delta") && e.contains("checking..."))
+        );
+
+        all.extend(
+            converter.feed(
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_abc", "function": {"name": "get_weather", "arguments": "{\"city\":"}}]}, "finish_reason": null}]})
+                )
+                .as_bytes(),
+            ),
+        );
+        all.extend(
+            converter.feed(
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"Tokyo\"}"}}]}, "finish_reason": null}]})
+                )
+                .as_bytes(),
+            ),
+        );
+        all.extend(
+            converter.feed(
+                format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+                    json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
+                )
+                .as_bytes(),
+            ),
+        );
+
+        let arg_deltas: Vec<_> =
+            all.iter().filter(|e| e.contains("response.function_call_arguments.delta")).collect();
+        assert_eq!(arg_deltas.len(), 2);
+        assert!(all.iter().any(|e| e.contains("response.function_call_arguments.done")));
+
+        let completed =
+            all.iter().find(|e| e.contains("response.completed")).expect("completed event");
+        let json_str = completed.split("data: ").nth(1).unwrap().trim();
+        let val: Value = serde_json::from_str(json_str).unwrap();
+        let output = val["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["type"], "message");
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[1]["call_id"], "call_abc");
+        assert_eq!(output[1]["name"], "get_weather");
+        assert_eq!(output[1]["arguments"], "{\"city\":\"Tokyo\"}");
+        // include_usage 尾包 usage 必须正确保留
+        assert_eq!(val["response"]["usage"]["input_tokens"], 10);
+        assert_eq!(val["response"]["usage"]["output_tokens"], 5);
+    }
+
+    #[test]
+    fn convert_input_preserves_instructions_for_string_and_merges_parallel_tool_calls() {
+        let str_req = json!({
+            "model": "gpt-5",
+            "instructions": "Be concise",
+            "input": "hello",
+        });
+        let converted = convert_responses_to_chat_request(&serde_json::to_vec(&str_req).unwrap())
+            .expect("string input with instructions");
+        let chat: Value = serde_json::from_slice(&converted).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "Be concise");
+        assert_eq!(msgs[1]["role"], "user");
+
+        let parallel_req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"role": "user", "content": "run two"},
+                {"type": "function_call", "call_id": "c1", "name": "f1", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c2", "name": "f2", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok1"},
+                {"type": "function_call_output", "call_id": "c2", "output": "ok2"},
+            ]
+        });
+        let converted =
+            convert_responses_to_chat_request(&serde_json::to_vec(&parallel_req).unwrap()).unwrap();
+        let chat: Value = serde_json::from_slice(&converted).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["tool_calls"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn convert_chat_to_responses_preserves_tool_calls_incomplete_and_strips_think_tag() {
+        let chat_resp = json!({
+            "model": "gpt-5",
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "role": "assistant",
+                    "content": "thought<｜end▁of▁thinking｜>answer",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "exec", "arguments": "{\"cmd\":\"ls\"}"}
+                    }]
+                }
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+        });
+        let out = convert_chat_to_responses(&serde_json::to_vec(&chat_resp).unwrap()).unwrap();
+        let resp: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(resp["status"], "incomplete");
+        let items = resp["output"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["type"] == "reasoning"));
+        assert!(
+            items.iter().any(|i| i["type"] == "message" && i["content"][0]["text"] == "answer")
+        );
+        assert!(items.iter().any(|i| i["type"] == "function_call" && i["call_id"] == "call_1"));
     }
 }

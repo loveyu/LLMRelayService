@@ -205,16 +205,33 @@ impl IpcSender {
 pub struct IpcShutdownHandle {
     socket_path: PathBuf,
     accept_handle: tokio::task::JoinHandle<()>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    forward_handle: tokio::task::JoinHandle<()>,
+    writer_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl IpcShutdownHandle {
-    /// Graceful cleanup: briefly let queued IPC frames flush, stop accept loop, and remove socket.
+    /// Graceful cleanup: stop accepting new connections, drain queued IPC log frames up to 2s,
+    /// then clean up socket file.
     pub async fn shutdown(self) {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         self.accept_handle.abort();
+        let _ = self.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let _ = self.forward_handle.await;
+            let handles = {
+                let mut guard = self.writer_handles.lock().await;
+                std::mem::take(&mut *guard)
+            };
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
         let _ = tokio::fs::remove_file(&self.socket_path).await;
     }
 }
+
+const IPC_CONTROL_QUEUE_CAPACITY: usize = 64;
 
 pub struct IpcBridge {
     pub sender: IpcSender,
@@ -238,14 +255,20 @@ impl IpcBridge {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            {
+                warn!("Failed to set 0600 permissions on IPC socket {socket_path}: {e}");
+            }
         }
         info!("IPC listening on {socket_path}");
 
         let (global_tx, mut global_rx) = mpsc::channel::<RustToTsMessage>(IPC_QUEUE_CAPACITY);
         let (config_tx, config_rx) = mpsc::channel::<SyncConfigPayload>(64);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         let active_writers: Arc<Mutex<Vec<mpsc::Sender<RustToTsMessage>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let writer_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(Vec::new()));
 
         // Accept TS connections — spawn reader/writer per connection.
@@ -253,6 +276,7 @@ impl IpcBridge {
         let accept_handle = tokio::spawn({
             let config_tx = config_tx.clone();
             let active_writers = active_writers.clone();
+            let writer_handles = writer_handles.clone();
             async move {
                 loop {
                     let result = std::panic::AssertUnwindSafe(async {
@@ -261,16 +285,26 @@ impl IpcBridge {
                                 Ok((stream, _)) => {
                                     info!("TS IPC connected");
                                     let (reader, writer) = stream.into_split();
-                                    let (write_tx, write_rx) =
+                                    let (log_tx, log_rx) =
                                         mpsc::channel::<RustToTsMessage>(IPC_QUEUE_CAPACITY);
+                                    let (ctrl_tx, ctrl_rx) = mpsc::channel::<RustToTsMessage>(
+                                        IPC_CONTROL_QUEUE_CAPACITY,
+                                    );
 
-                                    active_writers.lock().await.push(write_tx.clone());
+                                    active_writers.lock().await.push(log_tx);
 
                                     let config_tx_conn = config_tx.clone();
-                                    let writer_task = tokio::spawn(write_frames(writer, write_rx));
+                                    let writer_task =
+                                        tokio::spawn(write_frames(writer, ctrl_rx, log_rx));
+                                    let abort_handle = writer_task.abort_handle();
+                                    {
+                                        let mut handles = writer_handles.lock().await;
+                                        handles.retain(|h| !h.is_finished());
+                                        handles.push(writer_task);
+                                    }
                                     tokio::spawn(async move {
-                                        read_frames(reader, config_tx_conn, write_tx).await;
-                                        writer_task.abort();
+                                        read_frames(reader, config_tx_conn, ctrl_tx).await;
+                                        abort_handle.abort();
                                     });
                                 }
                                 Err(e) => {
@@ -294,36 +328,70 @@ impl IpcBridge {
             }
         });
 
-        // Forward global messages → all active connections
-        tokio::spawn(async move {
-            while let Some(msg) = global_rx.recv().await {
-                let mut writers = active_writers.lock().await;
-                // Keep only writers whose channels are still open
-                writers.retain(|tx| !tx.is_closed());
-                if writers.is_empty() {
-                    warn!("IPC message dropped: no active TS connections");
-                    continue;
+        // Forward global messages → all active connections; drain pending messages on shutdown.
+        let forward_handle = tokio::spawn({
+            let active_writers = active_writers.clone();
+            let mut shutdown_rx = shutdown_rx;
+            async move {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        maybe = global_rx.recv() => match maybe {
+                            Some(m) => m,
+                            None => break,
+                        },
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                while let Ok(pending) = global_rx.try_recv() {
+                                    dispatch_to_writers(&active_writers, pending).await;
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    dispatch_to_writers(&active_writers, msg).await;
                 }
-                for tx in writers.iter() {
-                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg.clone()) {
-                        warn!("IPC writer queue full, dropping log frame");
-                    }
-                }
+                // Drop all log_tx clones so connected writers observe channel close and flush.
+                active_writers.lock().await.clear();
             }
         });
 
         Ok(IpcBridge {
             sender: IpcSender { tx: global_tx },
             config_rx,
-            shutdown_handle: IpcShutdownHandle { socket_path: path, accept_handle },
+            shutdown_handle: IpcShutdownHandle {
+                socket_path: path,
+                accept_handle,
+                shutdown_tx,
+                forward_handle,
+                writer_handles,
+            },
         })
+    }
+}
+
+async fn dispatch_to_writers(
+    active_writers: &Arc<Mutex<Vec<mpsc::Sender<RustToTsMessage>>>>,
+    msg: RustToTsMessage,
+) {
+    let mut writers = active_writers.lock().await;
+    writers.retain(|tx| !tx.is_closed());
+    if writers.is_empty() {
+        warn!("IPC message dropped: no active TS connections");
+        return;
+    }
+    for tx in writers.iter() {
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg.clone()) {
+            warn!("IPC writer queue full, dropping log frame");
+        }
     }
 }
 
 async fn read_frames(
     mut reader: impl AsyncRead + Unpin,
     config_tx: mpsc::Sender<SyncConfigPayload>,
-    write_tx: mpsc::Sender<RustToTsMessage>,
+    control_tx: mpsc::Sender<RustToTsMessage>,
 ) {
     let mut buf = Vec::with_capacity(65536);
     let mut tmp = vec![0u8; 65536];
@@ -354,11 +422,11 @@ async fn read_frames(
                                     TsToRustMessage::ReloadConfig => {
                                         info!("TS requested config reload");
                                         let _ =
-                                            write_tx.try_send(RustToTsMessage::RequestConfigSync);
+                                            control_tx.try_send(RustToTsMessage::RequestConfigSync);
                                     }
                                     TsToRustMessage::Ping { timestamp } => {
-                                        let _ =
-                                            write_tx.try_send(RustToTsMessage::Pong { timestamp });
+                                        let _ = control_tx
+                                            .try_send(RustToTsMessage::Pong { timestamp });
                                     }
                                 },
                                 Err(e) => warn!("Bad IPC frame: {e}"),
@@ -383,20 +451,47 @@ async fn read_frames(
 
 async fn write_frames(
     mut writer: impl AsyncWrite + Unpin,
-    mut rx: mpsc::Receiver<RustToTsMessage>,
+    mut ctrl_rx: mpsc::Receiver<RustToTsMessage>,
+    mut log_rx: mpsc::Receiver<RustToTsMessage>,
 ) {
-    while let Some(msg) = rx.recv().await {
-        match serde_json::to_vec(&msg) {
-            Ok(payload) => match FrameCodec::encode(&payload) {
-                Ok(frame) => {
-                    if let Err(e) = writer.write_all(&frame).await {
-                        error!("IPC write error: {e}");
-                        return;
+    loop {
+        // 控制帧（Pong/RequestConfigSync）始终优先于日志帧，防止高负载日志背压饿死心跳
+        let msg = tokio::select! {
+            biased;
+            maybe = ctrl_rx.recv() => match maybe {
+                Some(m) => m,
+                None => {
+                    while let Ok(m) = log_rx.try_recv() {
+                        if !write_single_frame(&mut writer, &m).await {
+                            return;
+                        }
                     }
+                    return;
                 }
-                Err(e) => warn!("Skipping oversized IPC frame: {e}"),
             },
-            Err(e) => warn!("Serialize error: {e}"),
+            maybe = log_rx.recv() => match maybe {
+                Some(m) => m,
+                None => return,
+            },
+        };
+        if !write_single_frame(&mut writer, &msg).await {
+            return;
         }
     }
+}
+
+async fn write_single_frame(writer: &mut (impl AsyncWrite + Unpin), msg: &RustToTsMessage) -> bool {
+    match serde_json::to_vec(msg) {
+        Ok(payload) => match FrameCodec::encode(&payload) {
+            Ok(frame) => {
+                if let Err(e) = writer.write_all(&frame).await {
+                    error!("IPC write error: {e}");
+                    return false;
+                }
+            }
+            Err(e) => warn!("Skipping oversized IPC frame: {e}"),
+        },
+        Err(e) => warn!("Serialize error: {e}"),
+    }
+    true
 }

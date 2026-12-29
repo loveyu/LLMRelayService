@@ -56,16 +56,54 @@ pub fn parse_type_forced_prefix(pathname: &str) -> (String, Option<UpstreamType>
     }
 }
 
+/// Check whether a request path contains directory traversal segments (`..`, `%2e%2e`) or backslashes.
+pub fn has_path_traversal(pathname: &str) -> bool {
+    if pathname.contains('\\') {
+        return true;
+    }
+    let decoded = percent_decode_ascii(pathname);
+    if decoded.contains('\\') {
+        return true;
+    }
+    decoded.split('/').any(|seg| seg == "..") || pathname.split('/').any(|seg| seg == "..")
+}
+
+fn percent_decode_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Strip a leading `/openai/` or `/anthropic/` type-forced prefix from `path`,
-/// returning a slice that begins at the following `/`. Returns the original
-/// slice untouched when no such prefix is present. Used to normalize paths at
-/// the URL-building boundary so callers that forward the raw request pathname
-/// (e.g. failover fallbacks) cannot double the prefix onto targetBaseUrl.
+/// returning a slice that always begins at the following `/`. Returns the original
+/// slice untouched when no such prefix with a trailing `/` boundary is present.
 fn strip_type_forced_prefix(path: &str) -> &str {
-    if let Some(rest) = path.strip_prefix("/openai") {
-        rest
-    } else if let Some(rest) = path.strip_prefix("/anthropic") {
-        rest
+    if path.starts_with("/openai/") {
+        &path["/openai".len()..]
+    } else if path.starts_with("/anthropic/") {
+        &path["/anthropic".len()..]
     } else {
         path
     }
@@ -174,13 +212,9 @@ fn resolve_explicit_target_route(
     expected_type: UpstreamType,
     providers: &std::collections::HashMap<String, ConfigEntry>,
 ) -> Option<RouteResult> {
-    let entry = resolve_provider_by_ref(&target.provider, providers)?;
+    let (channel_name, entry) = resolve_provider_by_ref(&target.provider, providers)?;
 
     if !entry.enabled {
-        return None;
-    }
-
-    if entry.routing_visibility.as_ref() == Some(&RoutingVisibility::ExplicitOnly) {
         return None;
     }
 
@@ -189,18 +223,7 @@ fn resolve_explicit_target_route(
         return None;
     }
 
-    let channel_name = entry
-        .provider_uuid
-        .as_ref()
-        .and_then(|uuid| {
-            providers
-                .iter()
-                .find(|(_, e)| e.provider_uuid.as_deref() == Some(uuid.as_str()))
-                .map(|(name, _)| name.clone())
-        })
-        .unwrap_or_else(|| target.provider.clone());
-
-    let mut route = build_route_result(&channel_name, entry, pathname, search);
+    let mut route = build_route_result(channel_name, entry, pathname, search);
     route.upstream_request_model = entry
         .models
         .as_ref()
@@ -212,13 +235,16 @@ fn resolve_explicit_target_route(
 fn resolve_provider_by_ref<'a>(
     reference: &str,
     providers: &'a std::collections::HashMap<String, ConfigEntry>,
-) -> Option<&'a ConfigEntry> {
+) -> Option<(&'a str, &'a ConfigEntry)> {
     // Try direct name match first
-    if let Some(entry) = providers.get(reference) {
-        return Some(entry);
+    if let Some((name, entry)) = providers.get_key_value(reference) {
+        return Some((name.as_str(), entry));
     }
     // Try UUID match
-    providers.values().find(|e| e.provider_uuid.as_deref() == Some(reference))
+    providers
+        .iter()
+        .find(|(_, e)| e.provider_uuid.as_deref() == Some(reference))
+        .map(|(name, e)| (name.as_str(), e))
 }
 
 pub fn build_route_result(
@@ -234,21 +260,35 @@ pub fn build_route_result(
     // `/anthropic` (e.g. https://open.bigmodel.cn/api/anthropic) would be forwarded to
     // `.../anthropic/anthropic/v1/messages` and 404 upstream.
     let path = strip_type_forced_prefix(path);
+    let base = entry.target_base_url.trim_end_matches('/');
 
-    // TS behavior: for OpenAI type, strip /v1 prefix so the provider's
-    // targetBaseUrl (which includes /v1) doesn't double up.
-    // For Anthropic, pass path through unchanged.
-    let normalized_path =
-        if entry.upstream_type == UpstreamType::OpenAI && is_model_routed_path(path) {
-            &path[3..] // strip leading "/v1"
-        } else {
-            path
-        };
-
-    let target_url = if search.is_empty() {
-        format!("{}{}", entry.target_base_url, normalized_path)
+    // TS behavior: for OpenAI type, strip `/v1` prefix so the provider's
+    // targetBaseUrl (which includes `/v1`) doesn't double up.
+    // For Anthropic, avoid `/v1/v1/...` when targetBaseUrl already ends with `/v1`.
+    let normalized_path = if entry.upstream_type == UpstreamType::OpenAI
+        || (entry.upstream_type == UpstreamType::Anthropic && base.ends_with("/v1"))
+    {
+        path.strip_prefix("/v1")
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .unwrap_or(path)
     } else {
-        format!("{}{}?{}", entry.target_base_url, normalized_path, search)
+        path
+    };
+
+    // Always separate base URL and path with `/` when non-empty so path content can never
+    // rewrite URL authority (e.g. `@attacker.com`).
+    let target_url = if normalized_path.is_empty() {
+        if search.is_empty() { base.to_string() } else { format!("{base}?{search}") }
+    } else if normalized_path.starts_with('/') {
+        if search.is_empty() {
+            format!("{base}{normalized_path}")
+        } else {
+            format!("{base}{normalized_path}?{search}")
+        }
+    } else if search.is_empty() {
+        format!("{base}/{normalized_path}")
+    } else {
+        format!("{base}/{normalized_path}?{search}")
     };
 
     RouteResult {
@@ -278,30 +318,28 @@ fn find_routes_by_model(
     search: &str,
     providers: &std::collections::HashMap<String, ConfigEntry>,
 ) -> Vec<RouteResult> {
-    let mut candidates: Vec<(&String, &ConfigEntry)> = providers
+    let mut candidates: Vec<(&String, &ConfigEntry, Option<String>)> = providers
         .iter()
-        .filter(|(_, e)| {
-            e.enabled
-                && e.upstream_type == expected_type
-                && e.routing_visibility.as_ref() != Some(&RoutingVisibility::ExplicitOnly)
+        .filter_map(|(name, e)| {
+            if !e.enabled
+                || e.upstream_type != expected_type
+                || e.routing_visibility.as_ref() == Some(&RoutingVisibility::ExplicitOnly)
+            {
+                return None;
+            }
+            let matched = e.models.as_ref()?.iter().find(|m| m.model == model)?;
+            Some((name, e, matched.upstream_model.clone()))
         })
         .collect();
 
     candidates.sort_by(|a, b| b.1.priority.cmp(&a.1.priority).then_with(|| a.0.cmp(b.0)));
 
     candidates
-        .iter()
-        .filter(|(_, entry)| {
-            entry.models.as_ref().is_some_and(|models| models.iter().any(|m| m.model == model))
-        })
-        .map(|(name, entry)| {
+        .into_iter()
+        .map(|(name, entry, upstream_request_model)| {
             let mut route = build_route_result(name, entry, pathname, search);
             route.resolved_model = Some(model.to_string());
-            route.upstream_request_model = entry
-                .models
-                .as_ref()
-                .and_then(|models| models.iter().find(|candidate| candidate.model == model))
-                .and_then(|candidate| candidate.upstream_model.clone());
+            route.upstream_request_model = upstream_request_model;
             route
         })
         .collect()
@@ -309,7 +347,9 @@ fn find_routes_by_model(
 
 fn deduplicate_route_results(results: &mut Vec<RouteResult>) {
     let mut seen = std::collections::HashSet::new();
-    results.retain(|r| seen.insert(r.channel_name.clone()));
+    results.retain(|r| {
+        seen.insert((r.channel_name.clone(), r.resolved_model.clone(), r.target_url.clone()))
+    });
 }
 
 #[cfg(test)]
@@ -506,5 +546,99 @@ mod tests {
         let routes =
             resolve_routes_by_model("/v1/messages", "", "claude-3", None, &providers, &aliases);
         assert_eq!(routes[0].target_url, "https://api.anthropic.com/v1/messages");
+    }
+
+    #[test]
+    fn strip_type_forced_prefix_blocks_authority_hijack_and_double_prefix_truncation() {
+        let mut providers = std::collections::HashMap::new();
+        providers
+            .insert("anth".to_string(), anthropic_entry("https://api.anthropic.com", "claude-3"));
+        providers.insert("oai".to_string(), openai_entry("https://api.openai.com/v1", "gpt-4o"));
+
+        // 攻击载荷 `/providers/anth/openai@attacker.com/steal` 不得剥离 `/openai` 改写 authority
+        let r =
+            resolve_explicit_route("/providers/anth/openai@attacker.com/steal", "", "", &providers)
+                .expect("explicit route");
+        assert_eq!(r.target_url, "https://api.anthropic.com/openai@attacker.com/steal");
+        let parsed = reqwest::Url::parse(&r.target_url).unwrap();
+        assert_eq!(parsed.host_str(), Some("api.anthropic.com"));
+
+        // 双重前缀不得被 `&path[3..]` 截断成 `enai/...`
+        let r2 = resolve_explicit_route(
+            "/providers/oai/openai/openai/v1/chat/completions",
+            "",
+            "gpt-4o",
+            &providers,
+        )
+        .expect("explicit route");
+        assert_eq!(r2.target_url, "https://api.openai.com/v1/openai/v1/chat/completions");
+    }
+
+    #[test]
+    fn has_path_traversal_catches_raw_encoded_and_backslash_segments() {
+        assert!(has_path_traversal("/providers/ch/../../admin"));
+        assert!(has_path_traversal("/v1/%2e%2e/admin"));
+        assert!(has_path_traversal("/v1/%2E%2E/admin"));
+        assert!(has_path_traversal("/v1\\admin"));
+        assert!(!has_path_traversal("/v1/chat/completions"));
+        assert!(!has_path_traversal("/providers/ch/v1/messages"));
+    }
+
+    #[test]
+    fn alias_targets_explicit_only_provider_and_keeps_same_channel_backup_model() {
+        let mut p = openai_entry("https://upstream.example/v1", "model-a");
+        p.routing_visibility = Some(RoutingVisibility::ExplicitOnly);
+        p.models.as_mut().unwrap().push(ModelConfig {
+            model: "model-b".to_string(),
+            upstream_model: None,
+            context: None,
+            extra: serde_json::Map::new(),
+        });
+        let providers = std::collections::HashMap::from([("private-ch".to_string(), p)]);
+        let aliases = std::collections::HashMap::from([(
+            "my-alias".to_string(),
+            AliasTarget {
+                provider: "private-ch".to_string(),
+                model: "model-a".to_string(),
+                targets: Some(vec![
+                    ModelAliasTarget {
+                        provider: "private-ch".to_string(),
+                        model: "model-a".to_string(),
+                    },
+                    ModelAliasTarget {
+                        provider: "private-ch".to_string(),
+                        model: "model-b".to_string(),
+                    },
+                ]),
+                visible: true,
+                return_real_model: false,
+            },
+        )]);
+
+        // 普通直连不可命中 explicit_only 渠道
+        assert!(
+            resolve_routes_by_model(
+                "/v1/chat/completions",
+                "",
+                "model-a",
+                None,
+                &providers,
+                &aliases
+            )
+            .is_empty()
+        );
+
+        // 虚拟模型必须可命中 explicit_only 渠道且保留同渠道双模型目标
+        let routes = resolve_routes_by_model(
+            "/v1/chat/completions",
+            "",
+            "my-alias",
+            None,
+            &providers,
+            &aliases,
+        );
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].resolved_model.as_deref(), Some("model-a"));
+        assert_eq!(routes[1].resolved_model.as_deref(), Some("model-b"));
     }
 }

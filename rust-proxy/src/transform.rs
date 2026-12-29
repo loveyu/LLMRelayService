@@ -1,5 +1,7 @@
 use crate::config::UpstreamType;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Transform the request body for Anthropic providers.
 /// - Injects route-level system prompt
@@ -9,6 +11,10 @@ pub fn prepare_anthropic_request(
     route_system: Option<&str>,
     claude_code_compat: bool,
 ) -> Option<Vec<u8>> {
+    if route_system.is_none() && !claude_code_compat {
+        return None;
+    }
+
     let mut json: Value = serde_json::from_slice(body).ok()?;
 
     // Inject route system prompt
@@ -53,7 +59,7 @@ fn move_system_into_first_user_turn(json: &mut Value) {
                 .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let cc = blocks.last().and_then(|b| b.get("cache_control").cloned());
+            let cc = blocks.iter().rev().find_map(|b| b.get("cache_control").cloned());
             (text, cc)
         }
         _ => return,
@@ -63,9 +69,6 @@ fn move_system_into_first_user_turn(json: &mut Value) {
         return;
     }
 
-    // Remove system field
-    let _ = json.as_object_mut().map(|o| o.remove("system"));
-
     let mut moved_block = serde_json::json!({
         "type": "text",
         "text": format!("<system_instructions>\n{system_text}\n</system_instructions>"),
@@ -74,9 +77,9 @@ fn move_system_into_first_user_turn(json: &mut Value) {
         moved_block["cache_control"] = cc;
     }
 
-    // Inject into first user message
-    let messages = json.get_mut("messages").and_then(|m| m.as_array_mut());
-    if let Some(msgs) = messages {
+    // 先确认存在可写入的 user 消息后再删除 system，避免异常消息序列静默丢失系统提示词
+    let mut injected = false;
+    if let Some(msgs) = json.get_mut("messages").and_then(|m| m.as_array_mut()) {
         for msg in msgs.iter_mut() {
             if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
                 if let Some(content) = msg.get_mut("content") {
@@ -87,9 +90,11 @@ fn move_system_into_first_user_turn(json: &mut Value) {
                                 {"type": "text", "text": s.as_str()}
                             ]);
                             *content = block;
+                            injected = true;
                         }
                         Value::Array(arr) => {
                             arr.insert(0, moved_block);
+                            injected = true;
                         }
                         _ => {}
                     }
@@ -98,6 +103,10 @@ fn move_system_into_first_user_turn(json: &mut Value) {
             }
         }
     }
+
+    if injected {
+        let _ = json.as_object_mut().map(|o| o.remove("system"));
+    }
 }
 
 /// Check if this is an Anthropic request (by route type)
@@ -105,10 +114,32 @@ pub fn is_anthropic(route_type: &UpstreamType) -> bool {
     matches!(route_type, UpstreamType::Anthropic)
 }
 
+const MAX_REWRITER_REGEX_CACHE: usize = 512;
+
+fn cached_model_regex(from_model: &str) -> Option<regex::Regex> {
+    static CACHE: OnceLock<Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(from_model) {
+        return Some(existing.clone());
+    }
+    let escaped = regex::escape(from_model);
+    // 兼容 OpenAI/Anthropic `model`、Gemini `modelVersion` 及常见 `*model` / `modelName` 键
+    let pattern_str =
+        format!(r#"("(?:[A-Za-z0-9_]*model|modelVersion|modelName)"\s*:\s*"){}(")"#, escaped);
+    let compiled = regex::Regex::new(&pattern_str).ok()?;
+    if guard.len() >= MAX_REWRITER_REGEX_CACHE {
+        guard.clear();
+    }
+    guard.insert(from_model.to_string(), compiled.clone());
+    Some(compiled)
+}
+
 /// Build a model name rewriter for response bodies.
 pub struct ModelRewriter {
     pattern: regex::Regex,
-    to_model: String,
+    escaped_to_model: String,
+    from_len: usize,
 }
 
 impl ModelRewriter {
@@ -116,10 +147,16 @@ impl ModelRewriter {
         if from_model == to_model {
             return None;
         }
-        let escaped = regex::escape(from_model);
-        let pattern_str = format!(r#"("(?:[A-Za-z0-9_]*model)"\s*:\s*"){}(")"#, escaped);
-        let pattern = regex::Regex::new(&pattern_str).ok()?;
-        Some(ModelRewriter { pattern, to_model: to_model.to_string() })
+        let pattern = cached_model_regex(from_model)?;
+        // 对替换值做 JSON 字符串转义（去掉外层引号），防止含引号/反斜杠破坏响应 JSON 合法性
+        let json_quoted = serde_json::to_string(to_model).ok()?;
+        let escaped_to_model = json_quoted.strip_prefix('"')?.strip_suffix('"')?.to_string();
+        Some(ModelRewriter { pattern, escaped_to_model, from_len: from_model.len() })
+    }
+
+    /// 跨 chunk 替换时需保留的最小尾部字节长度，避免长模型名跨分片漏改。
+    pub fn min_safe_tail(&self) -> usize {
+        self.from_len.saturating_add(64)
     }
 
     /// Rewrite model names in a text buffer.
@@ -127,7 +164,7 @@ impl ModelRewriter {
     /// Group 1 captures `"model_field_name": "` (prefix up to value opening quote)
     /// Group 2 captures `"` (value closing quote)
     pub fn rewrite_chunk(&self, buf: &str) -> String {
-        let to = &self.to_model;
+        let to = &self.escaped_to_model;
         self.pattern
             .replace_all(buf, |caps: &regex::Captures| format!("{}{}{}", &caps[1], to, &caps[2]))
             .into_owned()

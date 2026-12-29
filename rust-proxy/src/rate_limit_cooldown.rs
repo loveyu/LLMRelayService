@@ -19,6 +19,9 @@ struct CooldownKey {
 struct CooldownEntry {
     consecutive_429s: u32,
     until: Instant,
+    /// 冷却到期后在记忆窗口内保留连续 429 计数，确保探活再次 429 时能逐级指数退避；
+    /// 成功响应时立即删除复位。
+    memory_until: Instant,
     duration: Duration,
 }
 
@@ -40,6 +43,16 @@ pub struct RateLimitCooldowns {
 
 impl RateLimitCooldowns {
     pub fn remaining(&self, channel: &str, model: &str, enabled: bool) -> Option<Duration> {
+        self.remaining_at(channel, model, enabled, Instant::now())
+    }
+
+    fn remaining_at(
+        &self,
+        channel: &str,
+        model: &str,
+        enabled: bool,
+        now: Instant,
+    ) -> Option<Duration> {
         let key = cooldown_key(channel, model);
         let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !enabled {
@@ -47,12 +60,13 @@ impl RateLimitCooldowns {
             return None;
         }
 
-        let now = Instant::now();
         if let Some(entry) = entries.get(&key) {
             if let Some(remaining) = entry.until.checked_duration_since(now) {
                 return Some(remaining);
             }
-            entries.remove(&key);
+            if entry.memory_until <= now {
+                entries.remove(&key);
+            }
         }
         None
     }
@@ -83,13 +97,20 @@ impl RateLimitCooldowns {
             return Duration::ZERO;
         }
 
+        // 写入前回收已过记忆窗口的陈旧条目，避免高基数模型名长期滞留内存
+        entries.retain(|_, entry| entry.memory_until > now);
+
         let consecutive_429s = match entries.get(&key) {
-            Some(entry) if entry.until > now => entry.consecutive_429s.saturating_add(1),
+            Some(entry) if entry.memory_until > now => entry.consecutive_429s.saturating_add(1),
             _ => 1,
         };
         let duration = parse_retry_after(retry_after, wall_now)
             .unwrap_or_else(|| jittered_exponential_cooldown(&key, consecutive_429s, wall_now));
-        entries.insert(key, CooldownEntry { consecutive_429s, until: now + duration, duration });
+        let until = now + duration;
+        entries.insert(
+            key,
+            CooldownEntry { consecutive_429s, until, memory_until: until + MAX_COOLDOWN, duration },
+        );
         duration
     }
 
@@ -102,7 +123,7 @@ impl RateLimitCooldowns {
         let now = Instant::now();
         let wall_now = SystemTime::now();
         let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.retain(|_, entry| entry.until > now);
+        entries.retain(|_, entry| entry.memory_until > now);
 
         let mut result: Vec<_> = entries
             .iter()
@@ -267,5 +288,28 @@ mod tests {
         assert!(cooldowns.remaining("primary", "gpt-5", true).is_some());
         assert!(cooldowns.remaining("primary", "gpt-4", true).is_none());
         assert!(cooldowns.remaining("secondary", "gpt-5", true).is_none());
+    }
+
+    #[test]
+    fn expired_cooldown_retains_exponential_backoff_until_success() {
+        let cooldowns = RateLimitCooldowns::default();
+        let t0 = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let d1 = cooldowns.record_429_at("primary", "gpt-5", None, true, t0, wall);
+        // 冷却到期后调用 remaining_at 放行探测，但不得提前清除连续 429 计数
+        let t1 = t0 + d1 + Duration::from_secs(1);
+        assert!(cooldowns.remaining_at("primary", "gpt-5", true, t1).is_none());
+
+        // 探测再次命中 429 应升级到第 2 档（60s ± 20% = 48s..72s），而不是重置回 30s
+        let d2 = cooldowns.record_429_at(
+            "primary",
+            "gpt-5",
+            None,
+            true,
+            t1,
+            wall + Duration::from_secs(60),
+        );
+        assert!(d2 >= Duration::from_secs(48), "expected 2nd tier backoff >= 48s, got {d2:?}");
     }
 }

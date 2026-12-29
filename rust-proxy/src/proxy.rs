@@ -16,7 +16,10 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
+use futures::TryStreamExt;
+use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -56,13 +59,35 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "proxy-authorization",
 ];
 
-fn is_sensitive_header(name: &str) -> bool {
+pub(crate) fn is_sensitive_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SENSITIVE_HEADERS.contains(&lower.as_str())
 }
 
-fn strip_url_query(raw: &str) -> &str {
-    raw.split('?').next().unwrap_or(raw)
+/// 剥离 URL 中的 query、fragment 与 userinfo（username:password@），防止凭据落入日志。
+pub(crate) fn sanitize_url(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some(scheme_end) = without_query.find("://") {
+        let rest = &without_query[scheme_end + 3..];
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}{}{}",
+                &without_query[..scheme_end + 3],
+                &authority[at_pos + 1..],
+                &rest[authority_end..]
+            );
+        }
+    }
+    without_query.to_string()
 }
 
 fn truncate_ipc_payload(bytes: &[u8]) -> Option<String> {
@@ -166,6 +191,14 @@ impl http_body::Body for ReleaseConcurrencyBody {
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         Pin::new(&mut self.inner).poll_frame(cx)
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// Records a downstream disconnect when Axum drops the in-flight handler future.
@@ -237,20 +270,18 @@ fn build_forward_headers(
     let mut fwd = reqwest::header::HeaderMap::new();
 
     for (key, value) in original_headers.iter() {
-        let lower = key.as_str().to_lowercase();
-        // 剥离 hop-by-hop 头及客户端侧鉴权/Cookie，避免渠道未配 auth 时把网关密钥或 Cookie 发给上游
-        if hop_by_hop.contains(&lower)
-            || matches!(lower.as_str(), "authorization" | "x-api-key" | "cookie")
-        {
+        let name = key.as_str();
+        // 剥离 hop-by-hop 头及全部敏感鉴权/Cookie 头（含 x-goog-api-key/api-key/x-auth-token）
+        if hop_by_hop.contains(name) || is_sensitive_header(name) {
             continue;
         }
         if let Ok(v) = value.to_str()
-            && let (Ok(name), Ok(val)) = (
-                reqwest::header::HeaderName::from_bytes(key.as_str().as_bytes()),
+            && let (Ok(hname), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
                 reqwest::header::HeaderValue::from_str(v),
             )
         {
-            let _ = fwd.insert(name, val);
+            let _ = fwd.insert(hname, val);
         }
     }
 
@@ -281,7 +312,7 @@ fn redacted_headers(headers: &HeaderMap) -> Value {
     Value::Object(values)
 }
 
-fn redacted_reqwest_headers(headers: &reqwest::header::HeaderMap) -> Value {
+pub(crate) fn redacted_reqwest_headers(headers: &reqwest::header::HeaderMap) -> Value {
     let mut values = Map::new();
     for (name, value) in headers {
         let value = if is_sensitive_header(name.as_str()) {
@@ -344,6 +375,24 @@ async fn proxy_handler_inner(
     let pathname = uri.path();
     let search = uri.query().unwrap_or("");
 
+    // 入口拦截目录穿越段（`..` / `%2e%2e` / `\`），防止认证客户端携带上游凭据越出 targetBaseUrl 路径前缀
+    if routing::has_path_traversal(pathname) {
+        warn!(method = %method, path = pathname, "Rejected path traversal attempt");
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // 鉴权优先于大请求体解析与路由解析，防止未认证请求通过 404/401 枚举隐藏渠道或放大解析开销
+    let auth_result = {
+        let rt = state.routing.read().await;
+        match auth::authenticate(&headers, &state.gateway_admin_key, &rt.api_keys) {
+            Ok(a) => a,
+            Err((status, msg)) => {
+                warn!("Auth failed: {msg}");
+                return Err(status);
+            }
+        }
+    };
+
     let (stripped_path, forced_type) = routing::parse_type_forced_prefix(pathname);
     let (model, client_requested_stream) = if method == Method::POST {
         extract_model_and_stream_from_body(&body)
@@ -351,8 +400,19 @@ async fn proxy_handler_inner(
         (String::new(), false)
     };
 
-    // Resolve initial route & authenticate under the read lock without cloning full api_keys map
-    let (initial_route, failover_policy, timeouts, auth_outcome) = {
+    // Enforce per-key model allowlist
+    if !auth_result.allowed_models.is_empty() {
+        if model.is_empty() || model == "unknown" {
+            warn!("Cannot determine request model for API key with model restrictions");
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !auth::is_model_allowed(&model, &auth_result.allowed_models) {
+            warn!("Model '{model}' not in API key allowlist");
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+
+    let (initial_route, failover_policy, timeouts) = {
         let rt = state.routing.read().await;
         let initial_route = resolve_route(
             &stripped_path,
@@ -364,10 +424,7 @@ async fn proxy_handler_inner(
         );
         let failover_policy = rt.failover.clone();
         let timeouts = rt.timeouts.clone();
-        let auth_outcome = initial_route
-            .as_ref()
-            .map(|r| auth::authenticate(&headers, r, &state.gateway_admin_key, &rt.api_keys));
-        (initial_route, failover_policy, timeouts, auth_outcome)
+        (initial_route, failover_policy, timeouts)
     };
 
     let initial_route = match initial_route {
@@ -387,27 +444,6 @@ async fn proxy_handler_inner(
             return Err(StatusCode::NOT_FOUND);
         }
     };
-
-    // Authenticate
-    let auth_result = match auth_outcome.expect("route exists") {
-        Ok(a) => a,
-        Err((status, msg)) => {
-            warn!("Auth failed: {msg}");
-            return Err(status);
-        }
-    };
-
-    // Enforce per-key model allowlist
-    if !auth_result.allowed_models.is_empty() {
-        if model.is_empty() || model == "unknown" {
-            warn!("Cannot determine request model for API key with model restrictions");
-            return Err(StatusCode::FORBIDDEN);
-        }
-        if !auth::is_model_allowed(&model, &auth_result.allowed_models) {
-            warn!("Model '{model}' not in API key allowlist");
-            return Err(StatusCode::FORBIDDEN);
-        }
-    }
 
     // Authoritative provider type for this request (from the resolved initial route).
     // All failover fallbacks are constrained to this type so an Anthropic request can
@@ -431,6 +467,8 @@ async fn proxy_handler_inner(
     // 链上最后一个真实收到的上游错误响应快照:当后续渠道只出网络错误/超时/全部冷却
     // 耗尽时,回传该响应而不是网关自造的 502/504,保证客户端拿到真实的 HTTP 错误。
     let mut last_upstream_error: Option<CachedUpstreamError> = None;
+    let mut initial_rate_limit_snapshot_sent = false;
+    let mut request_log_emitted = false;
     let rate_limit_cooldown_enabled =
         failover_policy.enabled && failover_policy.retry_on_status_codes.contains(&429);
 
@@ -438,13 +476,7 @@ async fn proxy_handler_inner(
         if attempt_index >= active_routes.len() {
             warn!("All routes exhausted for {}", pathname);
             if let Some(cached) = last_upstream_error.as_ref() {
-                return Ok(return_cached_upstream_error(
-                    &state,
-                    &request_id,
-                    created_at,
-                    cached,
-                    None,
-                ));
+                return Ok(return_cached_upstream_error(&state, &request_id, created_at, cached));
             }
             emit_terminal_response_log(
                 &state,
@@ -463,74 +495,18 @@ async fn proxy_handler_inner(
 
         let route = active_routes[attempt_index].clone();
         let is_retry = attempt_index == 0 && retry_count > 0;
-        let route_model = route.upstream_request_model.as_deref().unwrap_or_else(|| {
-            rate_limit_cooldown::route_model(route.resolved_model.as_deref(), &model)
-        });
-
-        // 规则是数据库配置、计数是 Rust 内存。满载时不发送上游请求，直接寻找下一个候选。
-        let concurrency_rule = {
-            let rt = state.routing.read().await;
-            route.concurrency_rule_id.as_ref().and_then(|id| rt.concurrency_rules.get(id).cloned())
-        };
-        let mut concurrency_permit = concurrency_rule.as_ref().and_then(|rule| {
-            state.concurrency_limits.try_acquire(
-                &rule.id,
-                rule.max_concurrency,
-                &route.channel_name,
-                route_model,
-            )
-        });
-        if let Some(rule) = concurrency_rule.as_ref()
-            && concurrency_permit.is_none()
-        {
-            let skipped = format!("{} (并发规则 {} 已满)", describe_route(&route), rule.name);
-            failed_route_chain.push(skipped.clone());
-            if advance_to_next_route(
-                &mut active_routes,
-                &mut attempt_index,
-                &failover_policy,
-                &model,
-                &state,
-                pathname,
-                search,
-                request_type.clone(),
-                &stripped_path,
-            )
-            .await
-            {
-                let current = state.concurrency_limits.current(&rule.id);
-                failover_reason = Some(format!(
-                    "并发规则已满：渠道 {}，模型 {}，规则 {}，当前 {}/{}",
-                    route.channel_name, route_model, rule.name, current, rule.max_concurrency
-                ));
-                continue;
-            }
-            // 所有候选都已满：按可用性优先原则放行当前渠道，交给上游/外层自行排队。
-            warn!(
-                "All candidate routes are concurrency-limited; bypassing limit for {}",
-                route.channel_name
-            );
-            concurrency_permit = None;
-        }
-        if concurrency_permit.is_none() {
-            concurrency_permit =
-                Some(state.concurrency_limits.track(&route.channel_name, route_model));
-        }
+        let route_model = rate_limit_cooldown::route_model(
+            route.upstream_request_model.as_deref().or(route.resolved_model.as_deref()),
+            &model,
+        );
 
         let t_total = Instant::now();
 
         // ── OpenAI Responses API handling ──────────────────────────────
-        // Route matching uses the type-prefix-normalized path. Responses handling must do
-        // the same; otherwise `/openai/v1/responses` is forwarded unchanged and a
-        // `chat_compat` provider receives the unsupported upstream `/v1/responses` path.
-        // The resolved target also covers explicit `/providers/{name}/...` routes.
         let is_responses = responses::is_responses_request(&stripped_path, &route.target_url);
         let responses_mode = route.responses_mode.as_ref();
         let mut converting_responses = false;
 
-        // 该路由无法承接本次 Responses 请求(显式 disabled 或未配置支持)。
-        // 与冷却一样按"跳过该渠道"处理:初始路由命中时也继续 failover 到
-        // 同模型/站点策略下支持 Responses 的渠道,只有全部不可用才返回 501。
         let responses_blocked = is_responses
             && matches!(responses_mode, Some(crate::config::OpenAiResponsesMode::Disabled) | None);
 
@@ -549,40 +525,8 @@ async fn proxy_handler_inner(
 
         let fwd_headers = build_forward_headers(&headers, &route);
 
-        // Prepare request body (Anthropic transforms + model name rewriting)
-        let request_body = {
-            let mut b = body.to_vec();
-            // Responses chat_compat: convert before model rewrite
-            if converting_responses && !b.is_empty() {
-                b = responses::convert_responses_to_chat_request(&b).map_err(|(status, msg)| {
-                    warn!("Responses chat compat error: {msg}");
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST)
-                })?;
-            }
-            // 渠道模型映射只改写发送给上游的请求；它绝不能触发响应模型回写。
-            let upstream_model =
-                route.upstream_request_model.as_ref().or(route.resolved_model.as_ref());
-            if let Some(resolved) = upstream_model
-                && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&b)
-            {
-                json["model"] = serde_json::Value::String(resolved.clone());
-                b = serde_json::to_vec(&json).unwrap_or(b);
-            }
-            // Anthropic-specific transforms
-            if transform::is_anthropic(&route.upstream_type) && !b.is_empty() {
-                transform::prepare_anthropic_request(
-                    &b,
-                    route.system_prompt.as_deref(),
-                    route.claude_code_compat,
-                )
-                .unwrap_or(b)
-            } else {
-                b
-            }
-        };
-
-        // Responses 请求 + 当前路由不支持:跳过该路由继续 failover(初始路由
-        // 命中同样适用),只有所有路由都不支持时才返回 501。
+        // 先判断 Responses 支持度、429 冷却、建连熔断，全部通过后再占并发槽与改写大请求体，
+        // 避免跳过路由白占并发槽及对 50MB 请求体做无谓解析拷贝。
         if responses_blocked {
             let was_fallback = attempt_index > 0;
             warn!(
@@ -623,11 +567,12 @@ async fn proxy_handler_inner(
                     &uri,
                     pathname,
                     &route,
+                    &target_url,
                     &model,
                     route_model,
                     &headers,
                     &fwd_headers,
-                    &request_body,
+                    &body,
                     &body,
                     auth_result.api_key_id.clone(),
                     auth_result.api_key_name.clone(),
@@ -645,12 +590,46 @@ async fn proxy_handler_inner(
                     },
                     retry_count,
                 );
+                request_log_emitted = true;
                 disconnect_guard.arm();
                 retry_count = 0;
                 continue;
             }
 
-            // 所有路由都不支持 Responses API:返回 501 并带明确的 JSON 错误体。
+            // 所有路由都不支持 Responses API: 确保先有 RequestLog 再补发 501 终态 ResponseLog。
+            if !request_log_emitted {
+                send_request_log(
+                    &state,
+                    &request_id,
+                    created_at,
+                    &method,
+                    &uri,
+                    pathname,
+                    &route,
+                    &target_url,
+                    &model,
+                    route_model,
+                    &headers,
+                    &fwd_headers,
+                    &body,
+                    &body,
+                    auth_result.api_key_id.clone(),
+                    auth_result.api_key_name.clone(),
+                    if was_fallback { Some(describe_route(&initial_route)) } else { None },
+                    failed_route_chain.clone(),
+                    failover_reason.clone(),
+                    Some(501),
+                    Some("Not Implemented".to_string()),
+                    None,
+                    if was_fallback { Some(initial_route.channel_name.clone()) } else { None },
+                    if was_fallback {
+                        Some(initial_route.resolved_model.clone().unwrap_or_else(|| model.clone()))
+                    } else {
+                        None
+                    },
+                    retry_count,
+                );
+            }
             let message = format!(
                 "渠道 {} 未启用 OpenAI Responses API（responsesMode={:?}），无法转发该请求",
                 route.channel_name, responses_mode
@@ -703,7 +682,6 @@ async fn proxy_handler_inner(
             )
             .await
             {
-                // 还有其他可用路由:真正跳过冷却中的渠道,记录 failover 轨迹。
                 let label = describe_route(&route);
                 if !failed_route_chain.contains(&label) {
                     failed_route_chain.push(label);
@@ -712,8 +690,6 @@ async fn proxy_handler_inner(
                     "429 冷却中：渠道 {}，模型 {}，剩余 {} 秒",
                     route.channel_name, route_model, retry_after_seconds
                 ));
-                // 冷却跳过并没有向该上游发请求，不能伪造本次请求收到过 429；
-                // 保留 failover_reason=rate_limit_cooldown 作为路由决策证据。
 
                 send_request_log(
                     &state,
@@ -723,11 +699,12 @@ async fn proxy_handler_inner(
                     &uri,
                     pathname,
                     &route,
+                    &target_url,
                     &model,
                     route_model,
                     &headers,
                     &fwd_headers,
-                    &request_body,
+                    &body,
                     &body,
                     auth_result.api_key_id.clone(),
                     auth_result.api_key_name.clone(),
@@ -745,6 +722,7 @@ async fn proxy_handler_inner(
                     },
                     retry_count,
                 );
+                request_log_emitted = true;
                 disconnect_guard.arm();
                 warn!(
                     "Rate-limit cooldown active for {} ({route_model}), skipping for {retry_after_seconds}s",
@@ -754,9 +732,6 @@ async fn proxy_handler_inner(
                 continue;
             }
 
-            // 没有任何可用 fallback:所有候选渠道都在 429 冷却中。忽略当前渠道的
-            // 冷却状态直接放行本次请求,让客户端拿到上游真实响应 —— 仍被限流则
-            // 透传真实的 Retry-After 与错误体;已恢复则成功并自动解除冷却。
             warn!(
                 "All candidate routes in rate-limit cooldown; bypassing cooldown for {} ({}) as last resort",
                 route.channel_name, route_model
@@ -800,11 +775,12 @@ async fn proxy_handler_inner(
                     &uri,
                     pathname,
                     &route,
+                    &target_url,
                     &model,
                     route_model,
                     &headers,
                     &fwd_headers,
-                    &request_body,
+                    &body,
                     &body,
                     auth_result.api_key_id.clone(),
                     auth_result.api_key_name.clone(),
@@ -822,6 +798,8 @@ async fn proxy_handler_inner(
                     },
                     retry_count,
                 );
+                request_log_emitted = true;
+                disconnect_guard.arm();
                 warn!("Circuit open, skipping {}", route.channel_name);
 
                 if advance_to_next_route(
@@ -842,13 +820,11 @@ async fn proxy_handler_inner(
                 }
 
                 if let Some(cached) = last_upstream_error.as_ref() {
-                    // 本渠道熔断跳过,但链上曾收到过真实 HTTP 响应:回传它。
                     return Ok(return_cached_upstream_error(
                         &state,
                         &request_id,
                         created_at,
                         cached,
-                        route.resolved_model.clone(),
                     ));
                 }
                 emit_terminal_response_log(
@@ -866,6 +842,90 @@ async fn proxy_handler_inner(
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
         }
+
+        // 并发准入放在可用性检查之后、发上游请求之前，避免被跳过的路由占槽或持槽 .await；
+        // 所有候选满载兜底放行时走 acquire_unbounded 仍计入规则计数，防止持续超卖。
+        let concurrency_rule = {
+            let rt = state.routing.read().await;
+            route.concurrency_rule_id.as_ref().and_then(|id| rt.concurrency_rules.get(id).cloned())
+        };
+        let mut concurrency_permit = if let Some(rule) = concurrency_rule.as_ref() {
+            match state.concurrency_limits.try_acquire(
+                &rule.id,
+                rule.max_concurrency,
+                &route.channel_name,
+                route_model,
+            ) {
+                Some(permit) => Some(permit),
+                None => {
+                    let skipped =
+                        format!("{} (并发规则 {} 已满)", describe_route(&route), rule.name);
+                    failed_route_chain.push(skipped);
+                    if advance_to_next_route(
+                        &mut active_routes,
+                        &mut attempt_index,
+                        &failover_policy,
+                        &model,
+                        &state,
+                        pathname,
+                        search,
+                        request_type.clone(),
+                        &stripped_path,
+                    )
+                    .await
+                    {
+                        let current = state.concurrency_limits.current(&rule.id);
+                        failover_reason = Some(format!(
+                            "并发规则已满：渠道 {}，模型 {}，规则 {}，当前 {}/{}",
+                            route.channel_name,
+                            route_model,
+                            rule.name,
+                            current,
+                            rule.max_concurrency
+                        ));
+                        continue;
+                    }
+                    warn!(
+                        "All candidate routes are concurrency-limited; bypassing limit for {}",
+                        route.channel_name
+                    );
+                    Some(state.concurrency_limits.acquire_unbounded(
+                        &rule.id,
+                        &route.channel_name,
+                        route_model,
+                    ))
+                }
+            }
+        } else {
+            Some(state.concurrency_limits.track(&route.channel_name, route_model))
+        };
+
+        // 仅在实际需要变换（Responses 兼容转换 / 模型名变化 / Anthropic system 或 claude_code_compat）
+        // 时才解析并序列化 JSON，常规直通请求直接复用 Bytes 零拷贝。
+        let request_body: Bytes =
+            match prepare_upstream_body(&body, &model, &route, converting_responses) {
+                Ok(b) => b,
+                Err((status_u16, msg)) => {
+                    warn!("Responses chat compat error: {msg}");
+                    let status =
+                        StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_REQUEST);
+                    if request_log_emitted {
+                        emit_terminal_response_log(
+                            &state,
+                            &request_id,
+                            created_at,
+                            status.as_u16(),
+                            status.canonical_reason().unwrap_or("BAD_REQUEST"),
+                            serde_json::json!({}),
+                            Some(msg),
+                            0,
+                            route.resolved_model.clone(),
+                            None,
+                        );
+                    }
+                    return Err(status);
+                }
+            };
 
         let upstream_method =
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
@@ -886,12 +946,10 @@ async fn proxy_handler_inner(
             "Proxying {} {} → {} ({})",
             method,
             pathname,
-            strip_url_query(&route.target_url),
+            sanitize_url(&target_url),
             route.channel_name,
         );
 
-        // Failover perspective for this attempt (matches TS `index.ts`):
-        // a fallback route (attempt_index > 0) records the initial route as failover_from.
         let is_fallback = attempt_index > 0;
         let failover_from = if is_fallback { Some(describe_route(&initial_route)) } else { None };
         let original_route_prefix =
@@ -901,18 +959,9 @@ async fn proxy_handler_inner(
         } else {
             None
         };
-        // 请求日志永远保留客户端所请求的公开模型；实际转发模型单独记录。
         let request_model_for_log = &model;
-        let upstream_request_model_for_log = route
-            .upstream_request_model
-            .as_deref()
-            .unwrap_or_else(|| route.resolved_model.as_deref().unwrap_or(&model));
+        let upstream_request_model_for_log = route_model;
 
-        // Fire-and-forget: persist the request before waiting for the upstream response.
-        // Axum drops the handler future when the client disconnects. If a non-streaming
-        // upstream has not produced response headers yet, logging after `send().await`
-        // would therefore lose the request entirely (for example, a client that cancels
-        // after 120s while the upstream only responds after 300s).
         send_request_log(
             &state,
             &request_id,
@@ -921,6 +970,7 @@ async fn proxy_handler_inner(
             &uri,
             pathname,
             &route,
+            &target_url,
             request_model_for_log,
             upstream_request_model_for_log,
             &headers,
@@ -939,6 +989,7 @@ async fn proxy_handler_inner(
             original_request_model,
             retry_count,
         );
+        request_log_emitted = true;
         disconnect_guard.arm();
 
         let t_send = Instant::now();
@@ -949,16 +1000,17 @@ async fn proxy_handler_inner(
             Ok(Ok(mut upstream_resp)) => {
                 state.circuit_breaker.record_connect_success(&circuit_key).await;
                 let status = upstream_resp.status().as_u16();
+                let status_reason =
+                    upstream_resp.status().canonical_reason().unwrap_or("OK").to_string();
                 if initial_response_status.is_none() {
                     initial_response_status = Some(status);
-                    initial_response_status_text =
-                        upstream_resp.status().canonical_reason().map(ToString::to_string);
+                    initial_response_status_text = Some(status_reason.clone());
                     initial_completed_at = Some(
                         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
                             as u64,
                     );
                 }
-                if (200..400).contains(&status) {
+                if (200..300).contains(&status) {
                     state.rate_limit_cooldowns.record_success(&route.channel_name, route_model);
                     let is_sse_val = upstream_resp
                         .headers()
@@ -982,7 +1034,21 @@ async fn proxy_handler_inner(
 
                     let result = match result {
                         Ok(r) => r,
-                        Err(BuildResponseError::Status(status)) => return Err(status),
+                        Err(BuildResponseError::Status(err_status)) => {
+                            emit_terminal_response_log(
+                                &state,
+                                &request_id,
+                                created_at,
+                                err_status.as_u16(),
+                                err_status.canonical_reason().unwrap_or("INTERNAL_SERVER_ERROR"),
+                                rh,
+                                Some("构造上游响应失败".to_string()),
+                                0,
+                                route.resolved_model.clone(),
+                                None,
+                            );
+                            return Err(err_status);
+                        }
                         Err(BuildResponseError::UpstreamDisconnected(error)) => {
                             emit_terminal_response_log(
                                 &state,
@@ -1000,14 +1066,18 @@ async fn proxy_handler_inner(
                         }
                     };
 
-                    let usage = result.usage.clone();
-                    let body_bytes = result.body_bytes;
-                    let body_content = result.body_content.clone();
+                    let ResponseWithUsage {
+                        mut response,
+                        usage,
+                        stop_reason,
+                        body_bytes,
+                        body_content,
+                        sse_observer,
+                    } = result;
                     let resp_model = route.resolved_model.clone();
                     let resp_hdrs = rh.clone();
                     let ttfb_ms = t_ttfb.as_millis() as u64;
                     let first_chunk = created_at.checked_add(ttfb_ms);
-                    let stop_reason = body_content.as_deref().and_then(extract_stop_reason);
                     {
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -1019,12 +1089,13 @@ async fn proxy_handler_inner(
                         state.ipc.send(RustToTsMessage::ResponseLog {
                             request_id: request_id.clone(),
                             response_status: status,
-                            response_status_text: "OK".to_string(),
+                            response_status_text: status_reason.clone(),
                             response_headers: rh,
                             response_body_bytes: body_bytes,
                             first_chunk_at: first_chunk,
                             first_token_at: first_chunk,
-                            completed_at: Some(now),
+                            // SSE 流刚建立时尚未结束，completed_at 留给流结束后的终态日志填充
+                            completed_at: if sse_observer.is_some() { None } else { Some(now) },
                             has_streaming_content: is_sse_val,
                             response_model: resp_model.clone(),
                             stop_reason,
@@ -1039,11 +1110,12 @@ async fn proxy_handler_inner(
                             disconnected_at: None,
                         });
                     }
-                    // SSE stream observer: wait for stream to complete, then send supplemental log with usage data
-                    if let Some(handle) = result.sse_observer {
+                    if let Some(handle) = sse_observer {
                         let ipc = state.ipc.clone();
                         let rid = request_id.clone();
-                        let hdrs = resp_hdrs.clone();
+                        let hdrs = resp_hdrs;
+                        let ok_status = status;
+                        let ok_reason = status_reason;
                         tokio::spawn(async move {
                             handle.notify.notified().await;
                             let obs_opt = {
@@ -1051,19 +1123,19 @@ async fn proxy_handler_inner(
                                     handle.observer.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.take()
                             };
-                            if let Some(obs) = obs_opt {
-                                let usage = obs.parse_usage();
-                                let body_text = obs.body_text();
+                            if let Some(mut obs) = obs_opt {
+                                let (usage, body_text) = obs.finish_and_extract();
                                 let disconnect_source =
                                     obs.disconnect_source.map(ToString::to_string);
                                 let disconnected_at = obs.disconnected_at_ms;
                                 let (final_status, final_status_text) = match obs.disconnect_source
                                 {
-                                    Some("client") => {
-                                        (CLIENT_CLOSED_REQUEST_STATUS, "Client Closed Request")
-                                    }
-                                    Some("upstream") => (502, "Upstream Disconnected"),
-                                    _ => (200, "OK"),
+                                    Some("client") => (
+                                        CLIENT_CLOSED_REQUEST_STATUS,
+                                        "Client Closed Request".to_string(),
+                                    ),
+                                    Some("upstream") => (502, "Upstream Disconnected".to_string()),
+                                    _ => (ok_status, ok_reason),
                                 };
                                 let now = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -1072,13 +1144,10 @@ async fn proxy_handler_inner(
                                 ipc.send(RustToTsMessage::ResponseLog {
                                     request_id: rid,
                                     response_status: final_status,
-                                    response_status_text: final_status_text.to_string(),
+                                    response_status_text: final_status_text,
                                     response_headers: hdrs,
                                     response_body_bytes: obs.total_bytes,
                                     first_chunk_at: obs.first_chunk_at_ms,
-                                    // Real first-token time when detected; fall back to first
-                                    // chunk (TTFB) for formats we can't classify, so the metric
-                                    // never regresses to blank for the rewrite/conversion paths.
                                     first_token_at: obs.first_token_at_ms.or(obs.first_chunk_at_ms),
                                     completed_at: disconnected_at.or(Some(now)),
                                     has_streaming_content: true,
@@ -1107,7 +1176,6 @@ async fn proxy_handler_inner(
                         t_total.as_secs_f64() * 1000.0,
                         status,
                     );
-                    let mut response = result.response;
                     if let Some(permit) = concurrency_permit.take() {
                         *response.body_mut() = Body::new(ReleaseConcurrencyBody {
                             inner: std::mem::take(response.body_mut()),
@@ -1143,8 +1211,6 @@ async fn proxy_handler_inner(
                     }
                 }
 
-                // TS behavior: only retry/fallback for explicitly retryable status codes.
-                // Non-retryable (e.g., 404, 401) are returned directly to the client.
                 let trigger = FailoverTrigger::Status(status);
                 {
                     let label = describe_route(&route);
@@ -1161,24 +1227,9 @@ async fn proxy_handler_inner(
                 if failover_policy.enabled
                     && failover::should_trigger_failover(&failover_policy, &trigger)
                 {
-                    // 即将丢弃该错误响应去重试/回退:先缓存快照。若后续渠道全部失败
-                    // (网络错误/超时/冷却耗尽),回传这个链上最后的真实 HTTP 响应,
-                    // 而不是网关自造的 502/504。
-                    let captured = CachedUpstreamError::capture(upstream_resp).await;
-                    if status == 429
-                        && let Ok(cached) = captured.as_ref()
-                    {
-                        emit_initial_rate_limit_snapshot(
-                            &state,
-                            &request_id,
-                            &route,
-                            &target_url,
-                            request_model_for_log,
-                            &fwd_headers,
-                            &request_body,
-                            cached,
-                        );
-                    }
+                    let captured =
+                        CachedUpstreamError::capture(upstream_resp, route.resolved_model.clone())
+                            .await;
                     if failover::should_retry_same_route(&trigger)
                         && retry_count < failover_policy.retry_attempts
                     {
@@ -1190,8 +1241,11 @@ async fn proxy_handler_inner(
                             "Status {status}, retrying same route ({retry_count}/{})",
                             failover_policy.retry_attempts
                         );
+                        drop(concurrency_permit);
+                        tokio::time::sleep(same_route_retry_backoff(retry_count)).await;
                         continue;
                     }
+                    drop(concurrency_permit);
                     if advance_to_next_route(
                         &mut active_routes,
                         &mut attempt_index,
@@ -1205,6 +1259,22 @@ async fn proxy_handler_inner(
                     )
                     .await
                     {
+                        if status == 429
+                            && !initial_rate_limit_snapshot_sent
+                            && let Ok(cached) = captured.as_ref()
+                        {
+                            initial_rate_limit_snapshot_sent = true;
+                            emit_initial_rate_limit_snapshot(
+                                &state,
+                                &request_id,
+                                &route,
+                                &target_url,
+                                request_model_for_log,
+                                &fwd_headers,
+                                &request_body,
+                                cached,
+                            );
+                        }
                         if let Ok(cached) = captured {
                             last_upstream_error = Some(cached);
                         }
@@ -1212,14 +1282,12 @@ async fn proxy_handler_inner(
                         continue;
                     }
 
-                    // 上游非 2xx 且无可用 failover：透传(缓存的)最后一个上游错误响应。
                     return match captured {
                         Ok(cached) => Ok(return_cached_upstream_error(
                             &state,
                             &request_id,
                             created_at,
                             &cached,
-                            route.resolved_model.clone(),
                         )),
                         Err(error) => {
                             emit_terminal_response_log(
@@ -1239,43 +1307,25 @@ async fn proxy_handler_inner(
                     };
                 }
 
-                // 非 failover 错误状态码(如 404、401)直接透传；透传前先补发响应日志，
-                // 否则日志页只能看到请求发起、看不到结束时间与上游错误体。
-                let err_headers = serde_json::to_value(
-                    upstream_resp
-                        .headers()
-                        .iter()
-                        .map(|(k, v)| {
-                            (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())
-                        })
-                        .collect::<std::collections::HashMap<_, _>>(),
+                // 非 failover 错误状态码（如 3xx/400/401/403/404）：统一有界读体并经 redacted_headers 脱敏落库，
+                // 不按 SSE 流放行，防止错误响应头泄密或提前释放并发许可。
+                return match CachedUpstreamError::capture(
+                    upstream_resp,
+                    route.resolved_model.clone(),
                 )
-                .unwrap_or_default();
-                return match build_response(upstream_resp, &route, false, "", 0, created_at).await {
-                    Ok(rw) => {
-                        emit_terminal_response_log(
-                            &state,
-                            &request_id,
-                            created_at,
-                            status,
-                            "ERROR",
-                            err_headers,
-                            rw.body_content.clone(),
-                            rw.body_bytes,
-                            route.resolved_model.clone(),
-                            None,
-                        );
-                        Ok(rw.response)
+                .await
+                {
+                    Ok(cached) => {
+                        Ok(return_cached_upstream_error(&state, &request_id, created_at, &cached))
                     }
-                    Err(BuildResponseError::Status(status)) => Err(status),
-                    Err(BuildResponseError::UpstreamDisconnected(error)) => {
+                    Err(error) => {
                         emit_terminal_response_log(
                             &state,
                             &request_id,
                             created_at,
                             502,
                             "Upstream Disconnected",
-                            err_headers,
+                            serde_json::json!({}),
                             Some(format!("读取上游错误响应时连接中断: {error}")),
                             0,
                             route.resolved_model.clone(),
@@ -1299,14 +1349,18 @@ async fn proxy_handler_inner(
                             as u64,
                     );
                 }
-                let trigger = if is_connect_error {
-                    FailoverTrigger::ConnectError(safe_err.to_string())
-                } else if is_timeout {
-                    FailoverTrigger::Timeout
+                // 共享 Client 仅配置了 connect_timeout，因此 reqwest 层 is_timeout 也属建连故障，
+                // 纳入熔断并归为 ConnectError 避免对黑洞上游无意义同路由重试。
+                let trigger = if is_connect_error || is_timeout {
+                    if is_connect_error {
+                        FailoverTrigger::ConnectError(safe_err.to_string())
+                    } else {
+                        FailoverTrigger::Timeout
+                    }
                 } else {
                     FailoverTrigger::NetworkError(safe_err.to_string())
                 };
-                if is_connect_error {
+                if is_connect_error || is_timeout {
                     let opened = state
                         .circuit_breaker
                         .record_connect_failure(
@@ -1316,7 +1370,10 @@ async fn proxy_handler_inner(
                         )
                         .await;
                     if opened {
-                        warn!("Circuit opened for {} after connect failure", route.channel_name);
+                        warn!(
+                            "Circuit opened for {} after connect failure/timeout",
+                            route.channel_name
+                        );
                     }
                 }
                 {
@@ -1330,7 +1387,8 @@ async fn proxy_handler_inner(
                 if failover_policy.enabled
                     && failover::should_trigger_failover(&failover_policy, &trigger)
                 {
-                    if failover::should_retry_same_route(&trigger)
+                    if !is_timeout
+                        && failover::should_retry_same_route(&trigger)
                         && retry_count < failover_policy.retry_attempts
                     {
                         retry_count += 1;
@@ -1340,8 +1398,11 @@ async fn proxy_handler_inner(
                             retry_count,
                             failover_policy.retry_attempts
                         );
+                        drop(concurrency_permit);
+                        tokio::time::sleep(same_route_retry_backoff(retry_count)).await;
                         continue;
                     }
+                    drop(concurrency_permit);
                     if advance_to_next_route(
                         &mut active_routes,
                         &mut attempt_index,
@@ -1362,28 +1423,31 @@ async fn proxy_handler_inner(
 
                 warn!("Upstream error: {safe_err}");
                 if let Some(cached) = last_upstream_error.as_ref() {
-                    // 本渠道只出了网络错误,但链上曾收到过真实 HTTP 响应:回传它。
                     return Ok(return_cached_upstream_error(
                         &state,
                         &request_id,
                         created_at,
                         cached,
-                        route.resolved_model.clone(),
                     ));
                 }
+                let (err_status, err_text) = if is_timeout {
+                    (StatusCode::GATEWAY_TIMEOUT, "GATEWAY_TIMEOUT")
+                } else {
+                    (StatusCode::BAD_GATEWAY, "BAD_GATEWAY")
+                };
                 emit_terminal_response_log(
                     &state,
                     &request_id,
                     created_at,
-                    502,
-                    "BAD_GATEWAY",
+                    err_status.as_u16(),
+                    err_text,
                     serde_json::json!({}),
                     Some(format!("连接上游失败: {safe_err}")),
                     0,
                     None,
                     Some("upstream"),
                 );
-                return Err(StatusCode::BAD_GATEWAY);
+                return Err(err_status);
             }
             Err(_) => {
                 // Timeout on first byte
@@ -1406,14 +1470,19 @@ async fn proxy_handler_inner(
                 if failover_policy.enabled
                     && failover::should_trigger_failover(&failover_policy, &trigger)
                 {
-                    if retry_count < failover_policy.retry_attempts {
+                    if failover::should_retry_same_route(&trigger)
+                        && retry_count < failover_policy.retry_attempts
+                    {
                         retry_count += 1;
                         warn!(
                             "Timeout — retrying ({}/{})",
                             retry_count, failover_policy.retry_attempts
                         );
+                        drop(concurrency_permit);
+                        tokio::time::sleep(same_route_retry_backoff(retry_count)).await;
                         continue;
                     }
+                    drop(concurrency_permit);
                     if advance_to_next_route(
                         &mut active_routes,
                         &mut attempt_index,
@@ -1433,13 +1502,11 @@ async fn proxy_handler_inner(
                 }
                 warn!("Upstream timeout");
                 if let Some(cached) = last_upstream_error.as_ref() {
-                    // 本渠道首字节超时,但链上曾收到过真实 HTTP 响应:回传它。
                     return Ok(return_cached_upstream_error(
                         &state,
                         &request_id,
                         created_at,
                         cached,
-                        route.resolved_model.clone(),
                     ));
                 }
                 emit_terminal_response_log(
@@ -1458,6 +1525,59 @@ async fn proxy_handler_inner(
             }
         }
     }
+}
+
+fn same_route_retry_backoff(retry_count: u32) -> std::time::Duration {
+    // 短退避（150ms / 300ms / 450ms，封顶 500ms），避免瞬时 5xx 0ms 连续重打放大抖动
+    let ms = (u64::from(retry_count) * 150).min(500);
+    std::time::Duration::from_millis(ms)
+}
+
+fn prepare_upstream_body(
+    body: &Bytes,
+    requested_model: &str,
+    route: &RouteResult,
+    converting_responses: bool,
+) -> Result<Bytes, (u16, String)> {
+    if body.is_empty() {
+        return Ok(body.clone());
+    }
+
+    let upstream_model =
+        route.upstream_request_model.as_deref().or(route.resolved_model.as_deref());
+    let needs_model_rewrite = upstream_model.is_some_and(|m| !m.is_empty() && m != requested_model);
+    let needs_anthropic_transform = transform::is_anthropic(&route.upstream_type)
+        && (route.system_prompt.is_some() || route.claude_code_compat);
+
+    if !converting_responses && !needs_model_rewrite && !needs_anthropic_transform {
+        return Ok(body.clone());
+    }
+
+    let mut buf = if converting_responses {
+        responses::convert_responses_to_chat_request(body)?
+    } else {
+        body.to_vec()
+    };
+
+    if needs_model_rewrite
+        && let Some(resolved) = upstream_model
+        && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&buf)
+    {
+        json["model"] = serde_json::Value::String(resolved.to_string());
+        buf = serde_json::to_vec(&json).unwrap_or(buf);
+    }
+
+    if needs_anthropic_transform
+        && let Some(transformed) = transform::prepare_anthropic_request(
+            &buf,
+            route.system_prompt.as_deref(),
+            route.claude_code_compat,
+        )
+    {
+        buf = transformed;
+    }
+
+    Ok(Bytes::from(buf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1515,7 +1635,9 @@ async fn try_add_fallbacks(
     let remaining_fallbacks = max_fallbacks - already_added;
 
     let rt = state.routing.read().await;
-    let existing: HashSet<_> = active_routes.iter().map(|r| r.channel_name.clone()).collect();
+    let route_dedup_key =
+        |r: &RouteResult| (r.channel_name.clone(), r.resolved_model.clone(), r.target_url.clone());
+    let existing: HashSet<_> = active_routes.iter().map(route_dedup_key).collect();
 
     // 1) Virtual model / same-model fallback: resolve by model name
     let all_routes = routing::resolve_routes_by_model(
@@ -1527,7 +1649,7 @@ async fn try_add_fallbacks(
         &rt.aliases,
     );
     let mut candidates: Vec<RouteResult> =
-        all_routes.into_iter().filter(|r| !existing.contains(&r.channel_name)).collect();
+        all_routes.into_iter().filter(|r| !existing.contains(&route_dedup_key(r))).collect();
 
     // 2) Custom per-model fallback models
     for fallback_model in &failover::get_custom_model_fallbacks(policy, model) {
@@ -1539,38 +1661,41 @@ async fn try_add_fallbacks(
             &rt.providers,
             &rt.aliases,
         ) {
-            if !existing.contains(&r.channel_name) {
+            if !existing.contains(&route_dedup_key(&r)) {
                 candidates.push(r);
             }
         }
     }
 
-    // 3) Site policy: any_model — still constrained to the request's provider type:
-    // an Anthropic-format request must never be forwarded to an OpenAI upstream (and
-    // vice versa); the body format is incompatible, so such forwarding is always invalid.
+    // 3) Site policy: any_model — 按 priority 降序 + 渠道名升序稳定排序，且仅限同协议类型
     if policy.model_fallback_mode == ModelFallbackMode::AnyModel {
-        for (name, entry) in rt.providers.iter() {
-            if entry.enabled
-                && entry.upstream_type == request_type
-                && entry.routing_visibility.as_ref() != Some(&RoutingVisibility::ExplicitOnly)
-                && !existing.contains(name)
-            {
-                // Reuse the canonical builder so the type-forced prefix is stripped and
-                // the path/search are normalized identically to the initial + same-model
-                // fallback paths (avoids `.../anthropic/anthropic/...` doubling).
-                candidates.push(routing::build_route_result(name, entry, pathname, search));
+        let mut any_providers: Vec<(&String, &crate::config::ConfigEntry)> = rt
+            .providers
+            .iter()
+            .filter(|(_, entry)| {
+                entry.enabled
+                    && entry.upstream_type == request_type
+                    && entry.routing_visibility.as_ref() != Some(&RoutingVisibility::ExplicitOnly)
+            })
+            .collect();
+        any_providers.sort_by(|a, b| b.1.priority.cmp(&a.1.priority).then_with(|| a.0.cmp(b.0)));
+        for (name, entry) in any_providers {
+            let candidate = routing::build_route_result(name, entry, pathname, search);
+            if !existing.contains(&route_dedup_key(&candidate)) {
+                candidates.push(candidate);
             }
         }
     }
     drop(rt);
 
     // Deduplicate and enforce maxFallbackAttempts
-    let mut seen: HashSet<String> = existing;
+    let mut seen = existing;
     let mut added = 0;
     let mut new_routes = Vec::new();
+    let circuit_enabled =
+        policy.enabled && policy.retry_on_network_error && policy.circuit_breaker_enabled;
     for r in candidates {
-        let key = r.channel_name.clone();
-        // 与主循环保持一致：优先使用 upstream_request_model 作为冷却键
+        let key = route_dedup_key(&r);
         let candidate_model = rate_limit_cooldown::route_model(
             r.upstream_request_model.as_deref().or(r.resolved_model.as_deref()),
             model,
@@ -1583,9 +1708,11 @@ async fn try_add_fallbacks(
                 policy.enabled && policy.retry_on_status_codes.contains(&429),
             )
             .is_some();
-        // Responses API 请求:fallback 候选必须支持(native/chat_compat)Responses 端点。
-        // 显式 disabled(或未知模式)的候选转发过去只会拿到网关自造的 501,对本次
-        // 请求形态不可用,直接排除 —— 让冷却/失败的初始渠道把真实错误透传给客户端。
+        let circuit_key = circuit_breaker::route_key(&r.channel_name, &r.target_url);
+        let circuit_open = state
+            .circuit_breaker
+            .is_open(&circuit_key, circuit_enabled, policy.circuit_breaker_cooldown_ms)
+            .await;
         let responses_unsupported = responses::is_responses_request(stripped_path, &r.target_url)
             && !matches!(
                 r.responses_mode,
@@ -1593,6 +1720,7 @@ async fn try_add_fallbacks(
                     | Some(crate::config::OpenAiResponsesMode::ChatCompat)
             );
         if !cooling_down
+            && !circuit_open
             && !responses_unsupported
             && !seen.contains(&key)
             && added < remaining_fallbacks
@@ -1614,6 +1742,7 @@ async fn try_add_fallbacks(
 struct ResponseWithUsage {
     response: Response,
     usage: Option<serde_json::Value>,
+    stop_reason: Option<String>,
     body_bytes: u64,
     body_content: Option<String>,
     sse_observer: Option<SseObserverHandle>,
@@ -1645,14 +1774,14 @@ async fn build_response(
         .is_some_and(|ct| ct.contains("text/event-stream"));
 
     for (key, value) in upstream_headers.iter() {
-        let lower = key.as_str().to_lowercase();
-        if hop_by_hop.contains(&lower) {
+        let name = key.as_str();
+        if hop_by_hop.contains(name) {
             continue;
         }
-        if let Ok(name) = HeaderName::from_bytes(key.as_str().as_bytes())
+        if let Ok(hname) = HeaderName::from_bytes(name.as_bytes())
             && let Ok(val) = HeaderValue::from_bytes(value.as_bytes())
         {
-            response_builder = response_builder.header(name, val);
+            response_builder = response_builder.header(hname, val);
         }
     }
 
@@ -1673,147 +1802,112 @@ async fn build_response(
     };
 
     if converting_responses && !is_sse {
-        // Non-streaming chat completions → Responses
+        // Non-streaming chat completions → Responses（保留上游非 hop-by-hop 头、应用模型回写并提取 usage）
         let body_bytes = read_bounded_bytes(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
             .await
             .map_err(BuildResponseError::UpstreamDisconnected)?;
-        let len = body_bytes.len() as u64;
         let converted = crate::responses::convert_chat_to_responses(&body_bytes)
             .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        let body_str = String::from_utf8_lossy(&converted).to_string();
-        let response = Response::builder()
-            .status(StatusCode::OK)
+        let raw_str = String::from_utf8_lossy(&converted).into_owned();
+        let body_str = match rewriter {
+            Some(rw) => rw.rewrite_chunk(&raw_str),
+            None => raw_str,
+        };
+        let len = body_str.len() as u64;
+        let (usage, stop_reason) = extract_usage_and_stop_reason(&body_str);
+        let body_bytes_out = Bytes::from(body_str.clone());
+        let response = response_builder
             .header("content-type", "application/json")
-            .body(Body::from(converted))
+            .body(Body::from(body_bytes_out))
             .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
         return Ok(ResponseWithUsage {
             response,
-            usage: None,
+            usage,
+            stop_reason,
             body_bytes: len,
             body_content: Some(body_str),
             sse_observer: None,
         });
     }
 
-    if let Some(rw) = rewriter {
-        if converting_responses && is_sse {
-            let observer_handle = SseObserverHandle::new(created_at);
-            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
+    if is_sse {
+        let observer_handle = SseObserverHandle::new(created_at);
+        // 流式错误统一剥离 URL，避免 query 凭据泄露至日志
+        let sanitized_stream =
+            upstream_resp.bytes_stream().map_err(|e| e.without_url().to_string());
+        let raw_stream = IdleTimeoutStream::new(sanitized_stream, idle_timeout_ms);
+        let response = if converting_responses {
             let conv = ChatSseToResponsesSse::new(responses_model);
             let sse_stream = ResponsesSseStream::new(raw_stream, conv);
             let observed = ObservingSseStream::new(sse_stream, observer_handle.clone());
-            let response = response_builder
+            response_builder
                 .header("content-type", "text/event-stream")
                 .body(Body::from_stream(observed))
-                .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-            return Ok(ResponseWithUsage {
-                response,
-                usage: None,
-                body_bytes: 0,
-                body_content: None,
-                sse_observer: Some(observer_handle),
-            });
-        }
-
-        if is_sse {
-            let observer_handle = SseObserverHandle::new(created_at);
-            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
+        } else if let Some(rw) = rewriter {
             let body_stream = ModelRewriteStream::new(raw_stream, rw);
             let observed = ObservingSseStream::new(body_stream, observer_handle.clone());
-            let response = response_builder
-                .body(Body::from_stream(observed))
-                .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-            return Ok(ResponseWithUsage {
-                response,
-                usage: None,
-                body_bytes: 0,
-                body_content: None,
-                sse_observer: Some(observer_handle),
-            });
+            response_builder.body(Body::from_stream(observed))
+        } else {
+            let observed = ObservingSseStream::new(raw_stream, observer_handle.clone());
+            response_builder.body(Body::from_stream(observed))
         }
-
-        // Non-SSE with model rewriter: read bounded body, rewrite, extract usage
-        let body_bytes = read_bounded_bytes(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
-            .await
-            .map_err(BuildResponseError::UpstreamDisconnected)?;
-        let len = body_bytes.len() as u64;
-        let rewritten = rw.rewrite_chunk(&String::from_utf8_lossy(&body_bytes));
-        let usage = extract_usage(&rewritten);
-        let response = response_builder
-            .body(Body::from(rewritten.clone()))
-            .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        Ok(ResponseWithUsage {
+        .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        return Ok(ResponseWithUsage {
             response,
-            usage,
-            body_bytes: len,
-            body_content: Some(rewritten),
-            sse_observer: None,
-        })
-    } else {
-        if converting_responses && is_sse {
-            let observer_handle = SseObserverHandle::new(created_at);
-            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
-            let conv = ChatSseToResponsesSse::new(responses_model);
-            let sse_stream = ResponsesSseStream::new(raw_stream, conv);
-            let observed = ObservingSseStream::new(sse_stream, observer_handle.clone());
-            let response = response_builder
-                .header("content-type", "text/event-stream")
-                .body(Body::from_stream(observed))
-                .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-            return Ok(ResponseWithUsage {
-                response,
-                usage: None,
-                body_bytes: 0,
-                body_content: None,
-                sse_observer: Some(observer_handle),
-            });
-        }
-
-        if is_sse {
-            let observer_handle = SseObserverHandle::new(created_at);
-            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
-            let body_stream = ObservingSseStream::new(raw_stream, observer_handle.clone());
-            let response = response_builder
-                .body(Body::from_stream(body_stream))
-                .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-            return Ok(ResponseWithUsage {
-                response,
-                usage: None,
-                body_bytes: 0,
-                body_content: None,
-                sse_observer: Some(observer_handle),
-            });
-        }
-
-        // Non-SSE: read bounded body, extract usage
-        let body_bytes = read_bounded_bytes(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
-            .await
-            .map_err(BuildResponseError::UpstreamDisconnected)?;
-        let len = body_bytes.len() as u64;
-        let body_str = String::from_utf8_lossy(&body_bytes).to_string();
-        let usage = extract_usage(&body_str);
-        let response = response_builder
-            .body(Body::from(body_bytes))
-            .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        Ok(ResponseWithUsage {
-            response,
-            usage,
-            body_bytes: len,
-            body_content: Some(body_str),
-            sse_observer: None,
-        })
+            usage: None,
+            stop_reason: None,
+            body_bytes: 0,
+            body_content: None,
+            sse_observer: Some(observer_handle),
+        });
     }
+
+    // Non-SSE: read bounded body, optionally rewrite model, extract usage & stop_reason in one pass
+    let body_bytes = read_bounded_bytes(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
+        .await
+        .map_err(BuildResponseError::UpstreamDisconnected)?;
+    let (response_bytes, body_str) = if let Some(rw) = rewriter {
+        let rewritten = rw.rewrite_chunk(&String::from_utf8_lossy(&body_bytes));
+        let out = Bytes::from(rewritten.clone());
+        (out, rewritten)
+    } else {
+        let s = String::from_utf8_lossy(&body_bytes).into_owned();
+        (body_bytes, s)
+    };
+    let len = response_bytes.len() as u64;
+    let (usage, stop_reason) = extract_usage_and_stop_reason(&body_str);
+    let response = response_builder
+        .body(Body::from(response_bytes))
+        .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(ResponseWithUsage {
+        response,
+        usage,
+        stop_reason,
+        body_bytes: len,
+        body_content: Some(body_str),
+        sse_observer: None,
+    })
 }
 
-fn extract_usage(body: &str) -> Option<serde_json::Value> {
-    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v.get("usage").cloned())
-}
-
-fn extract_stop_reason(body: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("stop_reason").cloned())
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
+fn extract_usage_and_stop_reason(body: &str) -> (Option<serde_json::Value>, Option<String>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let usage = v.get("usage").cloned();
+    let stop_reason = v
+        .get("stop_reason")
+        .or_else(|| v.get("status"))
+        .and_then(|s| s.as_str())
+        .map(ToString::to_string)
+        .or_else(|| {
+            v.get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(|s| s.as_str())
+                .map(ToString::to_string)
+        });
+    (usage, stop_reason)
 }
 
 struct CacheTokens {
@@ -1822,21 +1916,30 @@ struct CacheTokens {
     cached: Option<u32>,
 }
 
+fn clamp_u32(val: u64) -> u32 {
+    val.min(u32::MAX as u64) as u32
+}
+
 fn extract_cache_tokens(usage: &Option<serde_json::Value>) -> CacheTokens {
     match usage {
         Some(u) => CacheTokens {
             cache_creation: u
                 .get("cache_creation_input_tokens")
                 .or(u.get("cacheCreationInputTokens"))
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
+                .and_then(|v| v.as_u64().map(clamp_u32)),
             cache_read: u
                 .get("cache_read_input_tokens")
                 .or(u.get("cacheReadInputTokens"))
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
+                .and_then(|v| v.as_u64().map(clamp_u32)),
             cached: u
                 .get("cached_tokens")
                 .or(u.get("cachedTokens"))
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
+                .or_else(|| {
+                    u.get("prompt_tokens_details")
+                        .or_else(|| u.get("input_tokens_details"))
+                        .and_then(|d| d.get("cached_tokens"))
+                })
+                .and_then(|v| v.as_u64().map(clamp_u32)),
         },
         None => CacheTokens { cache_creation: None, cache_read: None, cached: None },
     }
@@ -1849,20 +1952,22 @@ fn extract_token_counts(
         Some(u) => (
             u.get("prompt_tokens")
                 .or(u.get("input_tokens"))
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
+                .and_then(|v| v.as_u64().map(clamp_u32)),
             u.get("completion_tokens")
                 .or(u.get("output_tokens"))
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
-            u.get("total_tokens").and_then(|v| v.as_u64().map(|n| n as u32)),
+                .and_then(|v| v.as_u64().map(clamp_u32)),
+            u.get("total_tokens").and_then(|v| v.as_u64().map(clamp_u32)),
         ),
         None => (None, None, None),
     }
 }
 
-/// A stream wrapper that applies ModelRewriter to each chunk with a safe tail buffer.
+/// A stream wrapper that applies ModelRewriter to each chunk with a safe tail buffer
+/// and preserves incomplete multi-byte UTF-8 sequences across chunk boundaries.
 struct ModelRewriteStream<S> {
     inner: S,
     rewriter: ModelRewriter,
+    pending_utf8: Vec<u8>,
     buffer: String,
     safe_tail: usize,
     drained: bool,
@@ -1870,7 +1975,49 @@ struct ModelRewriteStream<S> {
 
 impl<S> ModelRewriteStream<S> {
     fn new(inner: S, rewriter: ModelRewriter) -> Self {
-        Self { inner, rewriter, buffer: String::new(), safe_tail: 64, drained: false }
+        let safe_tail = rewriter.min_safe_tail();
+        Self {
+            inner,
+            rewriter,
+            pending_utf8: Vec::new(),
+            buffer: String::new(),
+            safe_tail,
+            drained: false,
+        }
+    }
+
+    fn decode_into_buffer(&mut self, chunk: &[u8]) {
+        self.pending_utf8.extend_from_slice(chunk);
+        loop {
+            match std::str::from_utf8(&self.pending_utf8) {
+                Ok(valid) => {
+                    self.buffer.push_str(valid);
+                    self.pending_utf8.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: std::str::from_utf8 guarantees `..valid_up_to` is valid UTF-8.
+                        if let Ok(valid) = std::str::from_utf8(&self.pending_utf8[..valid_up_to]) {
+                            self.buffer.push_str(valid);
+                        }
+                        self.pending_utf8.drain(..valid_up_to);
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            // 真正非法字节序列：替换为 U+FFFD 后跳过
+                            self.buffer.push('\u{FFFD}');
+                            self.pending_utf8.drain(..invalid_len);
+                        }
+                        None => {
+                            // 仅末尾 1..3 字节被 chunk 截断：留待下一 chunk 拼接
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1889,16 +2036,17 @@ where
         loop {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(chunk))) => {
-                    let text = String::from_utf8_lossy(&chunk);
-                    self.buffer.push_str(&text);
+                    self.decode_into_buffer(&chunk);
                     if self.buffer.len() > self.safe_tail {
                         let flush_end_raw = self.buffer.len() - self.safe_tail;
                         let flush_end = self.buffer.floor_char_boundary(flush_end_raw);
-                        let flush_part = self.buffer[..flush_end].to_string();
-                        self.buffer = self.buffer[flush_end..].to_string();
-                        return Poll::Ready(Some(Ok(Bytes::from(
-                            self.rewriter.rewrite_chunk(&flush_part),
-                        ))));
+                        if flush_end > 0 {
+                            let flush_part = self.buffer[..flush_end].to_string();
+                            self.buffer.drain(..flush_end);
+                            return Poll::Ready(Some(Ok(Bytes::from(
+                                self.rewriter.rewrite_chunk(&flush_part),
+                            ))));
+                        }
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
@@ -1906,8 +2054,13 @@ where
                 }
                 Poll::Ready(None) => {
                     self.drained = true;
+                    if !self.pending_utf8.is_empty() {
+                        let leftover = std::mem::take(&mut self.pending_utf8);
+                        self.buffer.push_str(&String::from_utf8_lossy(&leftover));
+                    }
                     if !self.buffer.is_empty() {
                         let rewritten = self.rewriter.rewrite_chunk(&self.buffer);
+                        self.buffer.clear();
                         return Poll::Ready(Some(Ok(Bytes::from(rewritten))));
                     }
                     return Poll::Ready(None);
@@ -1980,16 +2133,22 @@ fn resolve_route(
     routes.into_iter().next()
 }
 
+#[derive(Deserialize)]
+struct RequestMeta<'a> {
+    #[serde(default)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default)]
+    stream: Option<bool>,
+}
+
 fn extract_model_and_stream_from_body(body: &[u8]) -> (String, bool) {
     if body.is_empty() {
         return (String::new(), false);
     }
-    serde_json::from_slice::<serde_json::Value>(body)
+    serde_json::from_slice::<RequestMeta<'_>>(body)
         .ok()
-        .map(|v| {
-            let model = v.get("model").and_then(|m| m.as_str()).unwrap_or_default().to_string();
-            let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
-            (model, stream)
+        .map(|meta| {
+            (meta.model.map(|m| m.into_owned()).unwrap_or_default(), meta.stream.unwrap_or(false))
         })
         .unwrap_or_default()
 }
@@ -2035,16 +2194,19 @@ struct CachedUpstreamError {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    response_model: Option<String>,
 }
 
 impl CachedUpstreamError {
-    /// 消费上游错误响应并读全量 body 做快照。能触发 failover 的都是错误状态码,
-    /// 响应体不会是大体积 SSE 流,直接读全量即可;读取失败说明连接中断。
-    async fn capture(upstream_resp: reqwest::Response) -> Result<Self, String> {
+    /// 消费上游错误响应并读全量 body 做快照（有界 4MB）。
+    async fn capture(
+        upstream_resp: reqwest::Response,
+        response_model: Option<String>,
+    ) -> Result<Self, String> {
         let status = upstream_resp.status();
         let headers = upstream_resp.headers().clone();
         let body = read_bounded_bytes(upstream_resp, MAX_CACHED_ERROR_BYTES).await?;
-        Ok(Self { status, headers, body })
+        Ok(Self { status, headers, body, response_model })
     }
 
     fn headers_json(&self) -> Value {
@@ -2078,7 +2240,6 @@ fn return_cached_upstream_error(
     request_id: &str,
     created_at: u64,
     cached: &CachedUpstreamError,
-    response_model: Option<String>,
 ) -> Response {
     emit_terminal_response_log(
         state,
@@ -2089,7 +2250,7 @@ fn return_cached_upstream_error(
         cached.headers_json(),
         Some(cached.body_content()),
         cached.body.len() as u64,
-        response_model,
+        cached.response_model.clone(),
         None,
     );
     cached.to_response()
@@ -2114,7 +2275,7 @@ fn emit_initial_rate_limit_snapshot(
     state.ipc.send(RustToTsMessage::InitialRateLimitSnapshot {
         request_id: request_id.to_string(),
         route_prefix: route.channel_name.clone(),
-        target_url: strip_url_query(target_url).to_string(),
+        target_url: sanitize_url(target_url),
         request_model: request_model.to_string(),
         forwarded_payload: truncate_ipc_payload(forwarded_body),
         forward_headers: headers,
@@ -2133,6 +2294,7 @@ fn send_request_log(
     uri: &Uri,
     pathname: &str,
     route: &RouteResult,
+    actual_target_url: &str,
     model: &str,
     upstream_request_model: &str,
     headers: &HeaderMap,
@@ -2154,8 +2316,8 @@ fn send_request_log(
     let rid = request_id.to_string();
     let m = method.to_string();
     let p = pathname.to_string();
-    let fu = strip_url_query(&uri.to_string()).to_string();
-    let tu = strip_url_query(&route.target_url).to_string();
+    let fu = sanitize_url(&uri.to_string());
+    let tu = sanitize_url(actual_target_url);
     let rp = route.channel_name.clone();
     let rm = model.to_string();
     let urm = upstream_request_model.to_string();
@@ -2165,8 +2327,6 @@ fn send_request_log(
     let fp = truncate_ipc_payload(forwarded_body);
     let op = truncate_ipc_payload(original_body);
 
-    // `send` 仅写入无界 mpsc 队列，不会阻塞请求；同步入队可保证多次 retry/fallback
-    // 的 request_log 顺序稳定，避免旧 attempt 覆盖新 attempt 的路由与首次状态。
     state.ipc.send(RustToTsMessage::RequestLog {
         request_id: rid,
         created_at,
@@ -2197,9 +2357,6 @@ fn send_request_log(
     });
 }
 
-/// 终态响应日志（错误路径补发）：上游非 2xx / 网络错误 / 超时 / 路由耗尽时调用，
-/// 与成功路径的 ResponseLog 同构，保证日志页能看到结束时间、状态码与（如有）上游
-/// 错误体，便于排查 400/409/429 等失败请求。成功路径仍走内联的精细 timing 发送。
 #[allow(clippy::too_many_arguments)]
 fn emit_terminal_response_log(
     state: &AppState,
@@ -2213,12 +2370,10 @@ fn emit_terminal_response_log(
     response_model: Option<String>,
     disconnect_source: Option<&str>,
 ) {
-    let usage = body_content.as_deref().and_then(|b| {
-        serde_json::from_str::<serde_json::Value>(b).ok().and_then(|v| v.get("usage").cloned())
-    });
+    let (usage, stop_reason) =
+        body_content.as_deref().map(extract_usage_and_stop_reason).unwrap_or((None, None));
     let (input_tokens, output_tokens, total_tokens) = extract_token_counts(&usage);
     let cache = extract_cache_tokens(&usage);
-    let stop_reason = body_content.as_deref().and_then(extract_stop_reason);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
 
     let disconnect_source = disconnect_source.map(ToString::to_string);
@@ -2498,5 +2653,62 @@ mod tests {
         assert_eq!(redacted["x-goog-api-key"], "[REDACTED]");
         assert_eq!(redacted["cookie"], "[REDACTED]");
         assert_eq!(redacted["content-type"], "application/json");
+    }
+
+    #[test]
+    fn build_forward_headers_strips_all_sensitive_headers_and_sanitizes_url() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert("x-goog-api-key", HeaderValue::from_static("AIza-secret"));
+        incoming.insert("api-key", HeaderValue::from_static("azure-secret"));
+        incoming.insert("x-auth-token", HeaderValue::from_static("tok-secret"));
+        incoming.insert("content-type", HeaderValue::from_static("application/json"));
+
+        let route = RouteResult {
+            channel_name: "no-auth".to_string(),
+            upstream_type: crate::config::UpstreamType::OpenAI,
+            target_url: "https://example.com/v1/chat/completions".to_string(),
+            auth_header: None,
+            auth_value: None,
+            resolved_model: None,
+            upstream_request_model: None,
+            virtual_model: None,
+            return_real_model: false,
+            claude_code_compat: false,
+            system_prompt: None,
+            responses_mode: None,
+            concurrency_rule_id: None,
+        };
+        let fwd = build_forward_headers(&incoming, &route);
+        assert!(fwd.get("x-goog-api-key").is_none());
+        assert!(fwd.get("api-key").is_none());
+        assert!(fwd.get("x-auth-token").is_none());
+        assert_eq!(fwd.get("content-type").unwrap(), "application/json");
+
+        assert_eq!(
+            sanitize_url("https://user:pass@api.example.com/v1/models?key=secret#frag"),
+            "https://api.example.com/v1/models"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_rewrite_stream_preserves_multibyte_utf8_across_chunks_and_long_models() {
+        use futures::StreamExt;
+        let long_real =
+            "us.anthropic.claude-sonnet-4-20250514-v1:0-very-long-arn-suffix-1234567890";
+        let rewriter = ModelRewriter::new(long_real, "my-alias").expect("rewriter");
+        let payload = format!(r#"data: {{"model":"{long_real}","text":"你好世界🚀"}}"#);
+        let bytes = payload.as_bytes();
+        // 故意按 1 字节/chunk 切分，确保所有多字节 UTF-8 字符与长模型名均跨 chunk 边界
+        let chunks: Vec<Result<Bytes, String>> =
+            bytes.iter().map(|&b| Ok(Bytes::copy_from_slice(&[b]))).collect();
+        let mut stream = ModelRewriteStream::new(futures::stream::iter(chunks), rewriter);
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            out.extend_from_slice(&item.expect("chunk ok"));
+        }
+        let text = String::from_utf8(out).expect("valid utf8 without replacement chars");
+        assert!(text.contains("你好世界🚀"), "got: {text}");
+        assert!(text.contains("\"model\":\"my-alias\""), "got: {text}");
+        assert!(!text.contains(long_real), "real model leaked: {text}");
     }
 }
