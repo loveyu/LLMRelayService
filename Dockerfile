@@ -1,7 +1,8 @@
-ARG BASE_IMAGE=oven/bun:1-slim
+ARG BUILDER_IMAGE=oven/bun:1-slim
+ARG RUNNER_IMAGE=oven/bun:1-distroless
 
-# ── Stage 1: Build frontend ───────────────────────────────────────────────────
-FROM ${BASE_IMAGE} AS builder
+# ── Stage 1: Build frontend & bundle backend ──────────────────────────────────
+FROM ${BUILDER_IMAGE} AS builder
 
 WORKDIR /app
 
@@ -10,40 +11,32 @@ COPY package.json bun.lock bunfig.toml ./
 COPY console/ai-proxy-dashboard/package.json ./console/ai-proxy-dashboard/
 RUN bun install --frozen-lockfile
 
-# Copy source and build frontend static assets
+# Copy source, build frontend static assets, and bundle TS backend into a single file
 COPY . .
-RUN bun run build
+RUN bun run build \
+  && mkdir -p /app/bundle/src /app/bundle/logs /app/bundle/node_modules/@dqbd/tiktoken \
+  && bun build src/server.ts --target=bun --outdir=/app/bundle/src --external @dqbd/tiktoken --minify \
+  && cp src/degraded.html /app/bundle/src/ \
+  && cp -r dist drizzle /app/bundle/ \
+  && cp package.json bunfig.toml /app/bundle/ \
+  && cp \
+    node_modules/@dqbd/tiktoken/package.json \
+    node_modules/@dqbd/tiktoken/tiktoken.js \
+    node_modules/@dqbd/tiktoken/tiktoken.cjs \
+    node_modules/@dqbd/tiktoken/tiktoken_bg.js \
+    node_modules/@dqbd/tiktoken/tiktoken_bg.cjs \
+    node_modules/@dqbd/tiktoken/tiktoken_bg.wasm \
+    /app/bundle/node_modules/@dqbd/tiktoken/
 
-# Reinstall root production-only deps without peer type packages so dev tooling,
-# @types/* and frontend workspace deps stay out of the runtime node_modules
-RUN rm -rf node_modules && bun install --production --omit=peer --frozen-lockfile --filter llm-relay
-
-# ── Stage 2: Runtime ───────────────────────────────────────────────────────────
-FROM ${BASE_IMAGE} AS runner
+# ── Stage 2: Runtime (Debian distroless, glibc, no shell/curl) ────────────────
+FROM ${RUNNER_IMAGE} AS runner
 
 WORKDIR /app
 
-RUN mkdir -p /app/logs
-
-# curl provides stable HTTP/HTTPS/SOCKS proxy support under the Bun runtime.
-RUN dpkg -s ca-certificates curl >/dev/null 2>&1 \
-  || (apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*)
-
-# Copy TS runtime
-COPY --from=builder /app/package.json /app/bun.lock /app/bunfig.toml ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/src ./src
-COPY --from=builder /app/drizzle ./drizzle
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/drizzle.config.ts ./
+COPY --from=builder /app/bundle /app
 
 # Copy pre-built Rust binary (built in CI)
 COPY --chmod=755 rust-proxy/target/release/rust-proxy /usr/local/bin/rust-proxy
-
-# Copy entrypoint script
-COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 ENV PORT=3000
 ENV SERVER_HOST=0.0.0.0
@@ -52,6 +45,6 @@ ENV RUST_PROXY_HOST=0.0.0.0
 EXPOSE 3000 3301
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS --noproxy '*' "http://127.0.0.1:${PORT:-3000}/health" && curl -fsS --noproxy '*' "http://127.0.0.1:${RUST_PROXY_PORT:-3301}/health"
+  CMD ["/usr/local/bin/bun", "-e", "delete process.env.HTTP_PROXY; delete process.env.http_proxy; const p=process.env.PORT||'3000', r=process.env.RUST_PROXY_PORT||'3301'; const [a,b]=await Promise.all([fetch('http://127.0.0.1:'+p+'/health'), fetch('http://127.0.0.1:'+r+'/health')]); if(!a.ok||!b.ok) process.exit(1);"]
 
-ENTRYPOINT ["docker-entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/bun", "run", "/app/src/server.js"]

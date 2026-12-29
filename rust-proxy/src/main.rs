@@ -28,6 +28,11 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 轻量一次性子命令：供 TS 侧在无 curl 的 distroless 容器内经 HTTP/HTTPS/SOCKS5 代理拉取外部 JSON
+    if std::env::args().nth(1).as_deref() == Some("--fetch-json") {
+        return run_fetch_json_cli().await;
+    }
+
     let _log_guard = logging::init()?;
 
     info!("Starting LRS Rust Proxy Engine");
@@ -243,4 +248,45 @@ async fn concurrency_rules_handler(
         "channels": state.concurrency_limits.channel_snapshot(),
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct FetchJsonCliRequest {
+    url: String,
+    proxy: Option<String>,
+    timeout_ms: u64,
+    max_bytes: usize,
+}
+
+async fn run_fetch_json_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::{Read, Write};
+
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let req: FetchJsonCliRequest = serde_json::from_str(&input)?;
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(req.timeout_ms.max(1000)))
+        .redirect(reqwest::redirect::Policy::limited(3));
+    if let Some(proxy_url) = req.proxy.as_deref()
+        && !proxy_url.is_empty()
+    {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    }
+    let client = builder.build()?;
+    let mut resp = client.get(&req.url).send().await.map_err(|e| e.without_url())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("External resource responded with HTTP {}", status.as_u16()).into());
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
+        if body.len().saturating_add(chunk.len()) > req.max_bytes {
+            return Err(format!("External resource exceeded {} bytes", req.max_bytes).into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    std::io::stdout().write_all(&body)?;
+    Ok(())
 }

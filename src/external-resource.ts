@@ -1,4 +1,7 @@
+import { existsSync } from 'node:fs';
+
 const SUPPORTED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
+const HTTP_PROXY_PROTOCOLS = new Set(['http:', 'https:']);
 const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
 
 export function getExternalResourceProxyUrl(): string | null {
@@ -70,7 +73,55 @@ async function readBoundedStreamBytes(
   return merged;
 }
 
-async function requestJsonThroughProxy(url: string, proxyUrl: string, timeoutMs: number): Promise<unknown> {
+function resolveRustProxyBin(): string | null {
+  const candidates = [
+    process.env.RUST_PROXY_BIN,
+    `${import.meta.dir}/../rust-proxy/target/debug/rust-proxy`,
+    `${import.meta.dir}/../rust-proxy/target/release/rust-proxy`,
+    '/usr/local/bin/rust-proxy',
+  ];
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function requestJsonThroughRustHelper(
+  bin: string,
+  url: string,
+  proxyUrl: string,
+  timeoutMs: number,
+): Promise<unknown> {
+  const child = Bun.spawn([bin, '--fetch-json'], {
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+
+  try {
+    child.stdin.write(JSON.stringify({
+      url,
+      proxy: proxyUrl,
+      timeout_ms: timeoutMs,
+      max_bytes: MAX_RESPONSE_BYTES,
+    }));
+    child.stdin.end();
+  } catch {
+    // 子进程可能提前退出，交由下方 exited/stderr 统一报错
+  }
+
+  const [exitCode, body, stderr] = await Promise.all([
+    child.exited,
+    readBoundedStreamBytes(child.stdout, MAX_RESPONSE_BYTES),
+    new Response(child.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
+    throw new Error(sanitizeProxyStderr(stderr, proxyUrl) || `rust-proxy --fetch-json exited with code ${exitCode}`);
+  }
+  return JSON.parse(Buffer.from(body).toString('utf8')) as unknown;
+}
+
+async function requestJsonThroughCurl(url: string, proxyUrl: string, timeoutMs: number): Promise<unknown> {
   const child = Bun.spawn([
     'curl',
     '--silent',
@@ -105,6 +156,27 @@ async function requestJsonThroughProxy(url: string, proxyUrl: string, timeoutMs:
     throw new Error(sanitizeProxyStderr(stderr, proxyUrl) || `curl exited with code ${exitCode}`);
   }
   return JSON.parse(Buffer.from(body).toString('utf8')) as unknown;
+}
+
+async function requestJsonThroughProxy(url: string, proxyUrl: string, timeoutMs: number): Promise<unknown> {
+  const parsed = new URL(proxyUrl);
+  // HTTP/HTTPS 代理直接使用 Bun 原生 fetch，无需外部进程，适配 distroless 镜像
+  if (HTTP_PROXY_PROTOCOLS.has(parsed.protocol)) {
+    const response = await fetch(url, {
+      proxy: proxyUrl,
+      signal: AbortSignal.timeout(timeoutMs),
+    } as Parameters<typeof fetch>[1]);
+    if (!response.ok) throw new Error(`External resource responded with ${response.status}`);
+    const body = await readBoundedStreamBytes(response.body, MAX_RESPONSE_BYTES);
+    return JSON.parse(Buffer.from(body).toString('utf8')) as unknown;
+  }
+
+  // SOCKS5/SOCKS5H 代理优先走同容器内的 rust-proxy --fetch-json（无 curl 依赖），本地缺失二进制时回退 curl
+  const rustBin = resolveRustProxyBin();
+  if (rustBin) {
+    return requestJsonThroughRustHelper(rustBin, url, proxyUrl, timeoutMs);
+  }
+  return requestJsonThroughCurl(url, proxyUrl, timeoutMs);
 }
 
 export async function fetchExternalJson(url: string, timeoutMs: number): Promise<unknown> {
