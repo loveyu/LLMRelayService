@@ -116,9 +116,9 @@ export function fetchRequests(
   return requestJson(`/__console/api/requests?${params.toString()}`, undefined, "日志列表")
 }
 
-export function fetchUsageStats(query?: URLSearchParams): Promise<ConsoleUsageStatsPayload> {
+export function fetchUsageStats(query?: URLSearchParams, signal?: AbortSignal): Promise<ConsoleUsageStatsPayload> {
   const qs = query?.toString()
-  return requestJson(`/__console/api/stats${qs ? `?${qs}` : ""}`)
+  return requestJson(`/__console/api/stats${qs ? `?${qs}` : ""}`, signal ? { signal } : undefined)
 }
 
 export function fetchRequestDetail(
@@ -127,14 +127,14 @@ export function fetchRequestDetail(
   return requestJson(`/__console/api/requests/${encodeURIComponent(requestId)}`)
 }
 
-export async function login(password: string): Promise<void> {
+export async function login(password: string, remember = true): Promise<void> {
   const response = await fetch("/__console/login", {
     method: "POST",
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ password, remember }),
   })
 
   if (!response.ok) {
@@ -153,8 +153,8 @@ export function fetchProviders(): Promise<ConsoleProvidersPayload> {
   return requestJson("/__console/api/providers")
 }
 
-export function fetchConcurrencyRules(): Promise<ConcurrencyRulesPayload> {
-  return requestJson("/__console/api/concurrency-rules")
+export function fetchConcurrencyRules(signal?: AbortSignal): Promise<ConcurrencyRulesPayload> {
+  return requestJson("/__console/api/concurrency-rules", signal ? { signal } : undefined)
 }
 
 export function createConcurrencyRule(payload: { name: string; maxConcurrency: number }): Promise<void> {

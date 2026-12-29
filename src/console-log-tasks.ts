@@ -5,7 +5,7 @@ export function trackPendingConsoleLogTask(task: Promise<unknown>): void {
   pendingConsoleLogTasks.add(task);
   void task.finally(() => {
     pendingConsoleLogTasks.delete(task);
-  });
+  }).catch(() => undefined);
 }
 
 export async function waitForPendingConsoleLogTasks(): Promise<void> {
@@ -34,7 +34,7 @@ export function trackPendingConsoleRequestWrite(requestId: string, taskFactory: 
     if (pendingConsoleRequestWrites.get(requestId) === task) {
       pendingConsoleRequestWrites.delete(requestId);
     }
-  });
+  }).catch(() => undefined);
 
   return task;
 }

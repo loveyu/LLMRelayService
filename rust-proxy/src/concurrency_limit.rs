@@ -72,7 +72,7 @@ impl ConcurrencyLimits {
 
     /// 未绑定规则的请求也纳入实时观测，但不参与任何上限判断。
     pub fn track(&self, channel: &str, model: &str) -> ConcurrencyPermit {
-        let mut active = self.active.lock().expect("concurrency counters lock");
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         *active.channels.entry(channel.to_string()).or_default() += 1;
         *active.models.entry((channel.to_string(), model.to_string())).or_default() += 1;
         ConcurrencyPermit {

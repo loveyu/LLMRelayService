@@ -601,17 +601,28 @@ impl ChatSseToResponsesSse {
 
     /// Feed raw bytes. Returns Vec of SSE event strings ready to send.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        const MAX_SSE_BUF_BYTES: usize = 4 * 1024 * 1024;
         let mut events = Vec::new();
         self.buf.extend_from_slice(chunk);
 
         loop {
-            let line_end = self.buf.windows(2).position(|w| w == b"\n\n");
-            let idx = match line_end {
-                Some(i) => i,
-                None => break,
+            // 同时支持 LF (\n\n) 与 CRLF (\r\n\r\n) SSE 事件分隔符，防止 CRLF 流无限缓冲 OOM
+            let lf_pos = self.buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2usize));
+            let crlf_pos = self.buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (i, 4usize));
+            let Some((idx, sep_len)) = (match (lf_pos, crlf_pos) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }) else {
+                if self.buf.len() > MAX_SSE_BUF_BYTES {
+                    let drop_len = self.buf.len() - MAX_SSE_BUF_BYTES;
+                    self.buf.drain(..drop_len);
+                }
+                break;
             };
-            let sse_block = self.buf[..idx + 2].to_vec();
-            self.buf.drain(..idx + 2);
+            let sse_block = self.buf[..idx + sep_len].to_vec();
+            self.buf.drain(..idx + sep_len);
 
             let text = match std::str::from_utf8(&sse_block) {
                 Ok(t) => t,
@@ -1320,5 +1331,22 @@ mod tests {
             events.iter().find(|e| e.contains("response.completed")).expect("completed event");
         assert!(completed.contains("\"input_tokens\":0"), "got: {completed}");
         assert!(completed.contains("\"output_tokens\":0"), "got: {completed}");
+    }
+
+    #[test]
+    fn chat_sse_handles_crlf_delimiters() {
+        let mut converter = ChatSseToResponsesSse::new("gpt-5");
+        let events = converter.feed(
+            format!(
+                "data: {}\r\n\r\ndata: {}\r\n\r\n",
+                json!({"choices": [{"delta": {"content": "hello"}, "finish_reason": null}]}),
+                json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            )
+            .as_bytes(),
+        );
+        assert!(
+            events.iter().any(|e| e.contains("response.output_text.delta") && e.contains("hello"))
+        );
+        assert!(events.iter().any(|e| e.contains("response.completed")));
     }
 }

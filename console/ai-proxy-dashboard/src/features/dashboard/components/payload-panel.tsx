@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { ChevronDown, ChevronRight, Copy, ExternalLink } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -236,66 +236,85 @@ export function PayloadPanel({
   truncated: boolean
 }) {
   const { t } = useTranslation()
-  const payloadText = getPayloadText(payload)
-  const payloadBytes = getPayloadBytes(payload)
+  // 使用 useMemo 缓存大载荷格式化与 JSON 解析，避免切换标签时重复计算
+  const {
+    payloadText,
+    payloadBytes,
+    parsedJson,
+    isValidJson,
+    messages,
+    systemBlocks,
+    tools,
+  } = useMemo(() => {
+    const nextPayloadText = getPayloadText(payload)
+    const nextPayloadBytes = getPayloadBytes(payload)
 
-  let parsedJson: unknown = null
-  let isValidJson = false
+    let nextParsedJson: unknown = null
+    let nextIsValidJson = false
 
-  if (payloadText) {
-    try {
-      parsedJson = JSON.parse(payloadText)
-      isValidJson = true
-    } catch {
-      isValidJson = false
-    }
-  }
-
-  let messages: ChatMessage[] | null = null
-  let systemBlocks: Array<{ text: string }> | null = null
-  let tools: unknown = null
-  // 从 Responses API additional_tools 条目里抽出���工具，稍后与顶层 tools 合并。
-  let extractedTools: unknown[] | null = null
-
-  if (isValidJson && parsedJson && typeof parsedJson === "object") {
-    const obj = parsedJson as Record<string, unknown>
-
-    if (Array.isArray(obj.messages)) {
-      messages = obj.messages as ChatMessage[]
-    } else if (Array.isArray(obj.input)) {
-      const inputArr = obj.input as ResponsesItem[]
-      if (isResponsesApiInput(inputArr)) {
-        const norm = normalizeResponsesApiInput(inputArr)
-        messages = norm.messages
-        if (norm.tools.length > 0) extractedTools = norm.tools
-      } else {
-        // 非 Responses API 的 input 数组：保留旧行为，原样当作 messages。
-        messages = inputArr as unknown as ChatMessage[]
+    if (nextPayloadText) {
+      try {
+        nextParsedJson = JSON.parse(nextPayloadText)
+        nextIsValidJson = true
+      } catch {
+        nextIsValidJson = false
       }
     }
 
-    if (typeof obj.system === "string") {
-      systemBlocks = [{ text: obj.system }]
-    } else if (Array.isArray(obj.system)) {
-      systemBlocks = (obj.system as Array<Record<string, unknown>>)
-        .filter(
-          (block): block is { type: string; text: string } =>
-            block.type === "text" && typeof block.text === "string",
-        )
-        .map(({ text }) => ({ text }))
-      if (systemBlocks.length === 0) {
-        systemBlocks = [{ text: JSON.stringify(obj.system) }]
+    let nextMessages: ChatMessage[] | null = null
+    let nextSystemBlocks: Array<{ text: string }> | null = null
+    let nextTools: unknown = null
+    let extractedTools: unknown[] | null = null
+
+    if (nextIsValidJson && nextParsedJson && typeof nextParsedJson === "object") {
+      const obj = nextParsedJson as Record<string, unknown>
+
+      if (Array.isArray(obj.messages)) {
+        nextMessages = obj.messages as ChatMessage[]
+      } else if (Array.isArray(obj.input)) {
+        const inputArr = obj.input as ResponsesItem[]
+        if (isResponsesApiInput(inputArr)) {
+          const norm = normalizeResponsesApiInput(inputArr)
+          nextMessages = norm.messages
+          if (norm.tools.length > 0) extractedTools = norm.tools
+        } else {
+          nextMessages = inputArr as unknown as ChatMessage[]
+        }
       }
-    } else if (typeof obj.instructions === "string") {
-      systemBlocks = [{ text: obj.instructions }]
+
+      if (typeof obj.system === "string") {
+        nextSystemBlocks = [{ text: obj.system }]
+      } else if (Array.isArray(obj.system)) {
+        nextSystemBlocks = (obj.system as Array<Record<string, unknown>>)
+          .filter(
+            (block): block is { type: string; text: string } =>
+              block.type === "text" && typeof block.text === "string",
+          )
+          .map(({ text }) => ({ text }))
+        if (nextSystemBlocks.length === 0) {
+          nextSystemBlocks = [{ text: JSON.stringify(obj.system) }]
+        }
+      } else if (typeof obj.instructions === "string") {
+        nextSystemBlocks = [{ text: obj.instructions }]
+      }
+
+      const topTools =
+        Array.isArray(obj.tools) && obj.tools.length > 0 ? obj.tools : null
+      if (topTools || (extractedTools && extractedTools.length > 0)) {
+        nextTools = [...(topTools ?? []), ...(extractedTools ?? [])]
+      }
     }
 
-    const topTools =
-      Array.isArray(obj.tools) && obj.tools.length > 0 ? obj.tools : null
-    if (topTools || (extractedTools && extractedTools.length > 0)) {
-      tools = [...(topTools ?? []), ...(extractedTools ?? [])]
+    return {
+      payloadText: nextPayloadText,
+      payloadBytes: nextPayloadBytes,
+      parsedJson: nextParsedJson,
+      isValidJson: nextIsValidJson,
+      messages: nextMessages,
+      systemBlocks: nextSystemBlocks,
+      tools: nextTools,
     }
-  }
+  }, [payload])
 
   const hasMessages = messages !== null && messages.length > 0
   const hasSystem = systemBlocks !== null && systemBlocks.length > 0
@@ -321,7 +340,7 @@ export function PayloadPanel({
   const handleOpenBlob = () => {
     const blob = new Blob([payloadText], { type: "application/json" })
     const url = URL.createObjectURL(blob)
-    const win = window.open(url, "_blank")
+    const win = window.open(url, "_blank", "noopener,noreferrer")
     if (!win) {
       URL.revokeObjectURL(url)
       toast.error(t("payload.openBlobBlocked"))

@@ -78,10 +78,19 @@ function getStreamingObservationLimits(): { maxBytes: number; maxDurationMs: num
   };
 }
 
+const SENSITIVE_RESPONSE_HEADERS = new Set([
+  'authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+]);
+
 function captureResponseHeaders(headers: Headers): Record<string, string> {
   const captured: Record<string, string> = {};
   headers.forEach((value, key) => {
-    captured[key] = value;
+    captured[key] = SENSITIVE_RESPONSE_HEADERS.has(key.toLowerCase()) ? '[REDACTED]' : value;
   });
   return captured;
 }
@@ -238,9 +247,10 @@ function createObservationCollector(
   const observeStart = nowPerfMs();
   const isEventStream = isEventStreamContentType(contentType);
   const provider = getProviderAdapter(upstreamType);
-  const streamingLimits = isEventStream ? getStreamingObservationLimits() : null;
+  // 非流式与流式响应统一施加上限，防止超大非流式响应在观测阶段造成 3-4x 内存放大 OOM
+  const streamingLimits = getStreamingObservationLimits();
   const decoder = new TextDecoder();
-  const observationTimeoutMs = isEventStream ? (streamingLimits?.maxDurationMs ?? DEFAULT_RESPONSE_STREAM_LOG_MAX_DURATION_MS) : null;
+  const observationTimeoutMs = isEventStream ? streamingLimits.maxDurationMs : null;
 
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;

@@ -30,9 +30,13 @@ export function useUsageStats(
   const [rangeFilter, setRangeFilter] = useState<UsageRange>("24h")
 
   const loadIdRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
 
   const refresh = useCallback(
     async (options: { silent?: boolean } = {}) => {
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
       const loadId = ++loadIdRef.current
       const silent = options.silent ?? false
 
@@ -43,7 +47,7 @@ export function useUsageStats(
         if (clientFilter) query.set("client", clientFilter)
         if (rangeFilter !== "all") query.set("range", rangeFilter)
 
-        const data = await fetchUsageStats(query)
+        const data = await fetchUsageStats(query, controller.signal)
         if (loadId !== loadIdRef.current) return
 
         setOverview(data.overview ?? null)
@@ -51,6 +55,7 @@ export function useUsageStats(
         setFilters(data.filters ?? { routes: [], models: [], clients: [] })
         setTimeseries(data.timeseries ?? [])
       } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return
         if (loadId !== loadIdRef.current) return
         const message = error instanceof Error ? error.message : String(error)
         if (message === "unauthorized") {
@@ -69,6 +74,9 @@ export function useUsageStats(
 
   useEffect(() => {
     void refresh()
+    return () => {
+      abortRef.current?.abort()
+    }
   }, [refresh])
 
   useEffect(() => {
@@ -77,9 +85,20 @@ export function useUsageStats(
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void refresh({ silent: true })
+      if (!document.hidden) {
+        void refresh({ silent: true })
+      }
     }, 5000)
-    return () => window.clearInterval(timer)
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refresh({ silent: true })
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", onVisibility)
+    }
   }, [refresh])
 
   return {

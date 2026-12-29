@@ -204,11 +204,21 @@ export async function testProviderConnectivity(
   channelName: string,
   requestedModel?: string,
 ): Promise<AdminResult> {
+  await ensureProviderConfigsLoaded();
+  const provider = getProviderConfig(channelName);
+  if (!provider) {
+    return { status: 404, body: { error: `渠道 "${channelName}" 不存在` } };
+  }
+  if (!provider.auth?.value) {
+    return { status: 400, body: { error: `渠道 "${channelName}" 未配置认证信息（Credential）` } };
+  }
+
   // 测试逻辑已迁移到 Rust（POST /admin/providers/:channel/test）。
   // TS 这里只做本机转发：用 GATEWAY_API_KEY 作为管理凭证调用 Rust，由 Rust 用渠道
   // 自己的 targetBaseUrl + 真实凭证直连上游。返回结构与原实现一致（{ status, body }），
   // 上游 HTTP 状态由 Rust 原样返回，调用方（/__console 与 /api/v1）无需改动。
-  const rustHost = process.env.RUST_PROXY_HOST || '127.0.0.1';
+  const rawHost = process.env.RUST_PROXY_HOST || '127.0.0.1';
+  const rustHost = rawHost === '0.0.0.0' || rawHost === '::' ? '127.0.0.1' : rawHost;
   const rustPort = parseInt(process.env.RUST_PROXY_PORT || '3301', 10);
   const url = `http://${rustHost}:${rustPort}/admin/providers/${encodeURIComponent(channelName)}/test`;
 

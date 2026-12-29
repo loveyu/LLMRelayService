@@ -119,13 +119,13 @@ pub(crate) fn is_admin(headers: &HeaderMap, gateway_admin_key: &str) -> bool {
         return false;
     }
     if let Some(v) = headers.get("x-api-key").and_then(|h| h.to_str().ok())
-        && v.trim() == gateway_admin_key
+        && crate::auth::constant_time_eq(v.trim(), gateway_admin_key)
     {
         return true;
     }
     if let Some(v) = headers.get("authorization").and_then(|h| h.to_str().ok())
         && let Some(token) = v.strip_prefix("Bearer ")
-        && token.trim() == gateway_admin_key
+        && crate::auth::constant_time_eq(token.trim(), gateway_admin_key)
     {
         return true;
     }
@@ -231,35 +231,40 @@ pub async fn test_provider_handler(
         let req_body = build_probe_body(&test_model, false);
         let http_client = state.upstream_http_client().await;
         let start = Instant::now();
-        let send_result = tokio::time::timeout(
-            TEST_TIMEOUT,
-            build_probe_request(&http_client, &test_url, &auth_header, &auth_value, is_anthropic)
-                .json(&req_body)
-                .send(),
-        )
+        let probe_result = tokio::time::timeout(TEST_TIMEOUT, async {
+            let resp = build_probe_request(
+                &http_client,
+                &test_url,
+                &auth_header,
+                &auth_value,
+                is_anthropic,
+            )
+            .json(&req_body)
+            .send()
+            .await?;
+            let latency_ms = start.elapsed().as_millis();
+            Ok::<_, reqwest::Error>(
+                handle_upstream_response(resp, &test_model, latency_ms, is_anthropic).await,
+            )
+        })
         .await;
-        let latency_ms = start.elapsed().as_millis();
 
-        match send_result {
-            Ok(Ok(resp)) => {
-                match handle_upstream_response(resp, &test_model, latency_ms, is_anthropic).await {
-                    ProbeOutcome::Final(o) => o,
-                    ProbeOutcome::RetryStreaming => {
-                        // 首次探测到上游强制流式：记下，后续该组合直接走流式
-                        state.test_requires_stream.write().await.insert(mem_key);
-                        run_streaming_probe(
-                            &state,
-                            &test_url,
-                            &auth_header,
-                            &auth_value,
-                            &test_model,
-                            is_anthropic,
-                        )
-                        .await
-                    }
-                }
+        match probe_result {
+            Ok(Ok(ProbeOutcome::Final(o))) => o,
+            Ok(Ok(ProbeOutcome::RetryStreaming)) => {
+                // 首次探测到上游强制流式：记下，后续该组合直接走流式
+                state.test_requires_stream.write().await.insert(mem_key);
+                run_streaming_probe(
+                    &state,
+                    &test_url,
+                    &auth_header,
+                    &auth_value,
+                    &test_model,
+                    is_anthropic,
+                )
+                .await
             }
-            Ok(Err(err)) => connection_error(&test_model, latency_ms, &err),
+            Ok(Err(err)) => connection_error(&test_model, start.elapsed().as_millis(), err),
             Err(_) => timeout_error(&test_model),
         }
     };
@@ -288,19 +293,23 @@ async fn run_streaming_probe(
     let http_client = state.upstream_http_client().await;
 
     let start = Instant::now();
-    let send_result = tokio::time::timeout(
-        TEST_TIMEOUT,
-        build_probe_request(&http_client, test_url, auth_header, auth_value, is_anthropic)
-            .header("accept", "text/event-stream")
-            .json(&stream_body)
-            .send(),
-    )
+    let probe_result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let resp =
+            build_probe_request(&http_client, test_url, auth_header, auth_value, is_anthropic)
+                .header("accept", "text/event-stream")
+                .json(&stream_body)
+                .send()
+                .await?;
+        let latency_ms = start.elapsed().as_millis();
+        Ok::<_, reqwest::Error>(
+            handle_stream_response(resp, test_model, latency_ms, is_anthropic).await,
+        )
+    })
     .await;
-    let latency_ms = start.elapsed().as_millis();
 
-    match send_result {
-        Ok(Ok(resp)) => handle_stream_response(resp, test_model, latency_ms, is_anthropic).await,
-        Ok(Err(err)) => connection_error(test_model, latency_ms, &err),
+    match probe_result {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) => connection_error(test_model, start.elapsed().as_millis(), err),
         Err(_) => timeout_error(test_model),
     }
 }
@@ -341,6 +350,23 @@ fn build_probe_request(
     req
 }
 
+const MAX_PROBE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_bounded_text(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_PROBE_RESPONSE_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= MAX_PROBE_RESPONSE_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 async fn handle_upstream_response(
     resp: reqwest::Response,
     test_model: &str,
@@ -351,7 +377,8 @@ async fn handle_upstream_response(
     let hdrs = header_map_to_json(resp.headers());
 
     if resp.status().is_success() {
-        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        let body = read_bounded_text(resp).await;
+        let data: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let (content, has_thinking, stop_reason) = extract_content(&data, is_anthropic);
         return ProbeOutcome::Final(TestOutcome::new(
             build_success_result(
@@ -369,7 +396,7 @@ async fn handle_upstream_response(
     }
 
     // 非 2xx：解析上游错误，给出友好提示（与 TS 旧实现一致）
-    let error_text = resp.text().await.unwrap_or_default();
+    let error_text = read_bounded_text(resp).await;
 
     // 上游要求必须流式：切换为 stream=true 重试
     if looks_like_stream_required(&error_text) {
@@ -414,7 +441,7 @@ async fn handle_stream_response(
     let hdrs = header_map_to_json(resp.headers());
 
     if !resp.status().is_success() {
-        let error_text = resp.text().await.unwrap_or_default();
+        let error_text = read_bounded_text(resp).await;
         let error_detail = parse_error_detail(&error_text);
         let friendly = if !error_detail.is_empty() {
             format!("HTTP {status_code}: {error_detail}")
@@ -436,7 +463,7 @@ async fn handle_stream_response(
         );
     }
 
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_bounded_text(resp).await;
     let (content, has_thinking, stop_reason, usage) = parse_streamed_content(&body, is_anthropic);
     let raw = if is_anthropic {
         let mut raw = json!({
@@ -716,9 +743,10 @@ fn build_test_target(upstream_type: &UpstreamType, base_url: &str) -> (String, b
     }
 }
 
-fn connection_error(test_model: &str, latency_ms: u128, err: &reqwest::Error) -> TestOutcome {
+fn connection_error(test_model: &str, latency_ms: u128, err: reqwest::Error) -> TestOutcome {
+    let safe_err = err.without_url();
     TestOutcome::new(
-        TestResult::new("error", 0, format!("连接失败: {err}"), latency_ms, test_model, None),
+        TestResult::new("error", 0, format!("连接失败: {safe_err}"), latency_ms, test_model, None),
         false,
         json!({}),
     )
@@ -748,7 +776,7 @@ fn ok(result: TestResult) -> Response {
 /// 构造发往上游的请求头 map（content-type + 认证 + 可选 anthropic-version），用于日志。
 fn build_forward_headers_value(
     auth_header: &RouteAuthHeader,
-    auth_value: &str,
+    _auth_value: &str,
     is_anthropic: bool,
 ) -> Value {
     let mut map = serde_json::Map::new();
@@ -757,7 +785,7 @@ fn build_forward_headers_value(
         RouteAuthHeader::Authorization => "authorization",
         RouteAuthHeader::XApiKey => "x-api-key",
     };
-    map.insert(key.to_string(), Value::String(auth_value.to_string()));
+    map.insert(key.to_string(), Value::String("[REDACTED]".to_string()));
     if is_anthropic {
         map.insert("anthropic-version".to_string(), Value::String("2023-06-01".to_string()));
     }
@@ -792,35 +820,33 @@ fn emit_request_log(
     let fp = build_probe_body(test_model, starts_streaming).to_string();
     let fh = build_forward_headers_value(auth_header, auth_value, is_anthropic);
 
-    tokio::spawn(async move {
-        ipc.send(RustToTsMessage::RequestLog {
-            request_id: rid,
-            created_at,
-            method: "POST".to_string(),
-            route_prefix: rp,
-            upstream_type: ut,
-            path,
-            url: tu.clone(),
-            target_url: tu,
-            request_model: rm,
-            upstream_request_model: Some(urm),
-            original_payload: None,
-            forwarded_payload: Some(fp),
-            original_headers: json!({}),
-            forward_headers: fh,
-            api_key_id: None,
-            api_key_name: None,
-            source_request_type: SOURCE_REQUEST_TYPE.to_string(),
-            failover_from: None,
-            failover_chain: Vec::new(),
-            failover_reason: None,
-            initial_response_status: None,
-            initial_response_status_text: None,
-            initial_completed_at: None,
-            original_route_prefix: None,
-            original_request_model: None,
-            retry_attempt: 0,
-        });
+    ipc.send(RustToTsMessage::RequestLog {
+        request_id: rid,
+        created_at,
+        method: "POST".to_string(),
+        route_prefix: rp,
+        upstream_type: ut,
+        path,
+        url: tu.clone(),
+        target_url: tu,
+        request_model: rm,
+        upstream_request_model: Some(urm),
+        original_payload: None,
+        forwarded_payload: Some(fp),
+        original_headers: json!({}),
+        forward_headers: fh,
+        api_key_id: None,
+        api_key_name: None,
+        source_request_type: SOURCE_REQUEST_TYPE.to_string(),
+        failover_from: None,
+        failover_chain: Vec::new(),
+        failover_reason: None,
+        initial_response_status: None,
+        initial_response_status_text: None,
+        initial_completed_at: None,
+        original_route_prefix: None,
+        original_request_model: None,
+        retry_attempt: 0,
     });
 }
 
@@ -852,29 +878,27 @@ fn emit_response_log(state: &AppState, request_id: &str, created_at: u64, outcom
     let is_stream = outcome.is_stream;
     let response_headers = outcome.response_headers.clone();
 
-    tokio::spawn(async move {
-        ipc.send(RustToTsMessage::ResponseLog {
-            request_id: rid,
-            response_status: status,
-            response_status_text: status_text,
-            response_headers,
-            response_body_bytes,
-            first_chunk_at: Some(created_at),
-            first_token_at: Some(created_at),
-            completed_at,
-            has_streaming_content: is_stream,
-            response_model: Some(resp_model),
-            stop_reason,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
-            cached_input_tokens: None,
-            response_payload,
-            disconnect_source: None,
-            disconnected_at: None,
-        });
+    ipc.send(RustToTsMessage::ResponseLog {
+        request_id: rid,
+        response_status: status,
+        response_status_text: status_text,
+        response_headers,
+        response_body_bytes,
+        first_chunk_at: Some(created_at),
+        first_token_at: Some(created_at),
+        completed_at,
+        has_streaming_content: is_stream,
+        response_model: Some(resp_model),
+        stop_reason,
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: None,
+        cached_input_tokens: None,
+        response_payload,
+        disconnect_source: None,
+        disconnected_at: None,
     });
 }
 

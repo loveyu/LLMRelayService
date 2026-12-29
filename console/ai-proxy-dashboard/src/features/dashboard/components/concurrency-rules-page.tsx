@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Gauge, Plus, RefreshCw } from "lucide-react"
 import { PageHeader } from "@/components/ui/page-header"
 import { Button } from "@/components/ui/button"
@@ -13,11 +13,34 @@ export function ConcurrencyRulesPage({ onUnauthorized }: { onUnauthorized: () =>
   const [data, setData] = useState<ConcurrencyRulesPayload | null>(null)
   const [name, setName] = useState("")
   const [maxConcurrency, setMaxConcurrency] = useState("1")
+  const loadIdRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
   const load = useCallback(async () => {
-    try { setData(await fetchConcurrencyRules()) }
-    catch (error) { if (error instanceof Error && error.message === "unauthorized") onUnauthorized(); else toast.error(String(error)) }
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const loadId = ++loadIdRef.current
+    try {
+      const next = await fetchConcurrencyRules(controller.signal)
+      if (loadId === loadIdRef.current) setData(next)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return
+      if (loadId !== loadIdRef.current) return
+      if (error instanceof Error && error.message === "unauthorized") onUnauthorized()
+      else toast.error(String(error))
+    }
   }, [onUnauthorized])
-  useEffect(() => { void load(); const timer = window.setInterval(() => void load(), 3000); return () => window.clearInterval(timer) }, [load])
+  useEffect(() => {
+    void load()
+    const timer = window.setInterval(() => { if (!document.hidden) void load() }, 3000)
+    const onVisibility = () => { if (!document.hidden) void load() }
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", onVisibility)
+      abortRef.current?.abort()
+    }
+  }, [load])
   async function create() {
     try { await createConcurrencyRule({ name: name.trim(), maxConcurrency: Number(maxConcurrency) }); setName(""); setMaxConcurrency("1"); await load(); toast.success("并发规则已创建") }
     catch (error) { toast.error(error instanceof Error ? error.message : String(error)) }

@@ -33,8 +33,18 @@ jobs:
         with:
           bun-version-file: ".bun-version"
 
-      - name: Install frontend deps
-        run: cd console/ai-proxy-dashboard && bun install --frozen-lockfile
+      - name: Install workspace deps
+        run: bun install --frozen-lockfile
+
+      - name: Backend lint & typecheck
+        run: bun run lint && npx tsc --noEmit
+
+      - name: Backend tests (SQLite)
+        run: |
+          TMPDB=$(mktemp /tmp/lrs-ci-XXXXXX.db)
+          trap 'rm -f "$TMPDB" "${TMPDB}-wal" "${TMPDB}-shm"' EXIT
+          DATABASE_URL="sqlite:$TMPDB" TEST_DATABASE_URL="" bun -e 'import { runMigrations } from "./src/db/migrate"; const r = await runMigrations(process.env.DATABASE_URL!, true); if (r.state !== "success") process.exit(1);'
+          DATABASE_URL="sqlite:$TMPDB" TEST_DATABASE_URL="sqlite:$TMPDB" bun test
 
       - name: Frontend typecheck
         run: cd console/ai-proxy-dashboard && bun run typecheck
@@ -57,6 +67,9 @@ jobs:
 
       - name: Rust clippy
         run: cd rust-proxy && cargo clippy -- -D warnings
+
+      - name: Rust tests
+        run: cd rust-proxy && cargo test
 
       - name: Rust build (release)
         run: cd rust-proxy && cargo build --release

@@ -1,6 +1,7 @@
 import type { Context } from 'hono';
 import type { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { createProvider, deleteProvider, ensureProviderConfigsLoaded, getProviderInfo, getProviders, refreshRoutingConfigCache, resolveRoute, toggleProvider, updateProvider } from './config';
@@ -54,13 +55,17 @@ function resolveProviderMutationStatus(error: unknown): 400 | 403 | 404 {
   return 400;
 }
 
-function hashSecret(secret: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < secret.length; index += 1) {
-    hash ^= secret.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
+const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function signSessionPayload(payload: string, secret: string): string {
+  return createHmac('sha256', secret).update(payload).digest('base64url');
 }
 
 function getConsolePassword(): string {
@@ -71,13 +76,40 @@ function isPasswordConfigured(): boolean {
   return getConsolePassword().length > 0;
 }
 
-function getAuthToken(): string {
-  return `v1:${hashSecret(getConsolePassword())}`;
+function createAuthToken(maxAgeSeconds = SESSION_MAX_AGE_SECONDS): string {
+  const exp = Math.floor(Date.now() / 1000) + maxAgeSeconds;
+  const nonce = randomBytes(16).toString('base64url');
+  const payload = `v2.${exp}.${nonce}`;
+  const sig = signSessionPayload(payload, getConsolePassword());
+  return `${payload}.${sig}`;
+}
+
+function verifyAuthToken(token: string | undefined): boolean {
+  if (!token || !isPasswordConfigured()) return false;
+  const parts = token.split('.');
+  if (parts.length !== 4 || parts[0] !== 'v2') return false;
+  const exp = Number(parts[1]);
+  if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) return false;
+  const sig = parts[3];
+  if (!sig) return false;
+  const payload = `${parts[0]}.${parts[1]}.${parts[2]}`;
+  const expectedSig = signSessionPayload(payload, getConsolePassword());
+  return constantTimeEquals(sig, expectedSig);
 }
 
 function isAuthenticated(c: Context): boolean {
   if (!isPasswordConfigured()) return false;
-  return getCookie(c, CONSOLE_COOKIE_NAME) === getAuthToken();
+  return verifyAuthToken(getCookie(c, CONSOLE_COOKIE_NAME));
+}
+
+function isSecureRequest(c: Context): boolean {
+  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  if (proto === 'https') return true;
+  try {
+    return new URL(c.req.url).protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function wantsJson(c: Context): boolean {
@@ -86,33 +118,14 @@ function wantsJson(c: Context): boolean {
   return accept.includes('application/json') || contentType.includes('application/json');
 }
 
-async function readPassword(c: Context): Promise<string> {
-  const contentType = c.req.header('content-type') ?? '';
-
-  if (contentType.includes('application/json')) {
-    const payload = await c.req.json().catch(() => ({}));
-    return String((payload as { password?: unknown }).password ?? '');
-  }
-
-  const form = await c.req.formData().catch(() => null);
-  return String(form?.get('password') ?? '');
-}
-
-async function readGatewayKey(c: Context): Promise<string> {
-  const contentType = c.req.header('content-type') ?? '';
-
-  if (contentType.includes('application/json')) {
-    const payload = await c.req.json().catch(() => ({}));
-    return String((payload as { gatewayKey?: unknown }).gatewayKey ?? '');
-  }
-
-  const form = await c.req.formData().catch(() => null);
-  return String(form?.get('gatewayKey') ?? '');
-}
-
 function resolveStaticFilePath(requestPath: string): string | null {
   const candidatePath = requestPath === '/' ? '/index.html' : requestPath;
-  const decodedPath = decodeURIComponent(candidatePath);
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(candidatePath);
+  } catch {
+    return null;
+  }
   const relativePath = decodedPath.replace(/^\/+/, '');
   const resolvedPath = resolve(CONSOLE_UI_DIST_DIR, relativePath);
   const staticRootPrefix = `${CONSOLE_UI_DIST_DIR}/`;
@@ -268,21 +281,32 @@ async function handleLogin(c: Context): Promise<Response> {
     return c.redirect('/');
   }
 
-  const password = await readPassword(c);
-  const gatewayKey = await readGatewayKey(c);
-  const credential = password || gatewayKey;
-  if (credential !== getConsolePassword()) {
+  const contentType = c.req.header('content-type') ?? '';
+  let credential = '';
+  let remember = true;
+  if (contentType.includes('application/json')) {
+    const payload = await c.req.json().catch(() => ({})) as { password?: unknown; gatewayKey?: unknown; remember?: unknown };
+    credential = String(payload.password ?? payload.gatewayKey ?? '');
+    if (typeof payload.remember === 'boolean') remember = payload.remember;
+  } else {
+    const form = await c.req.formData().catch(() => null);
+    credential = String(form?.get('password') ?? form?.get('gatewayKey') ?? '');
+  }
+
+  if (!constantTimeEquals(credential, getConsolePassword())) {
     if (wantsJson(c)) {
       return c.json({ error: '密码不正确。' }, 401);
     }
     return c.redirect('/');
   }
 
-  setCookie(c, CONSOLE_COOKIE_NAME, getAuthToken(), {
+  const maxAge = remember ? SESSION_MAX_AGE_SECONDS : 24 * 60 * 60;
+  setCookie(c, CONSOLE_COOKIE_NAME, createAuthToken(maxAge), {
     httpOnly: true,
-    maxAge: 365 * 24 * 60 * 60,
+    ...(remember ? { maxAge: SESSION_MAX_AGE_SECONDS } : {}),
     path: '/',
     sameSite: 'Lax',
+    secure: isSecureRequest(c),
   });
 
   if (wantsJson(c)) {
@@ -539,7 +563,7 @@ export function registerConsoleRoutes(app: Hono<any>): void {
     const providers = getProviders();
     const [healthStatuses, recentHttpStatuses, cooldowns] = await Promise.all([
       getProviderHealthStatuses(),
-      getProviderRecentHttpStatuses(),
+      getProviderRecentHttpStatuses(3, Date.now() - 30 * 24 * 60 * 60 * 1000),
       getRateLimitCooldowns(),
     ]);
     const cooldownByRouteModel = new Map(cooldowns.cooldowns.map((item) => [`${item.channel}\u0000${item.model}`, item.remainingMs]));
@@ -562,8 +586,13 @@ export function registerConsoleRoutes(app: Hono<any>): void {
     if (!isPasswordConfigured()) return c.json({ error: 'GATEWAY_API_KEY 未设置' }, 503);
     if (!isAuthenticated(c)) return c.json({ error: '未授权' }, 401);
     const rules = await listConcurrencyRules();
-    const rustPort = Number(process.env.RUST_PROXY_PORT || 3311);
-    const runtime = await fetch(`http://127.0.0.1:${rustPort}/admin/concurrency-rules`)
+    const rawHost = process.env.RUST_PROXY_HOST || '127.0.0.1';
+    const rustHost = rawHost === '0.0.0.0' || rawHost === '::' ? '127.0.0.1' : rawHost;
+    const rustPort = Number(process.env.RUST_PROXY_PORT || 3301);
+    const runtime = await fetch(`http://${rustHost}:${rustPort}/admin/concurrency-rules`, {
+      headers: { 'x-api-key': getConsolePassword() },
+      signal: AbortSignal.timeout(5000),
+    })
       .then((response) => response.ok ? response.json() : { rules: [] })
       .catch(() => ({ rules: [] }));
     return c.json({ rules, runtime: (runtime as any).rules ?? [], channels: (runtime as any).channels ?? [] });
@@ -613,7 +642,7 @@ export function registerConsoleRoutes(app: Hono<any>): void {
       return c.json({ error: 'Provider 不存在' }, 404);
     }
 
-    const recentHttpStatuses = await getProviderRecentHttpStatuses();
+    const recentHttpStatuses = await getProviderRecentHttpStatuses(3, Date.now() - 30 * 24 * 60 * 60 * 1000);
     return c.json({
       ...provider,
       recentHttpStatuses: recentHttpStatuses.channels.get(provider.channelName) ?? [],

@@ -99,17 +99,25 @@ export function UsagePage({
   }, [rows])
 
   const handleExportCsv = () => {
+    const escapeCsvCell = (value: unknown): string => {
+      const raw = String(value ?? "")
+      // 防 Excel/Sheets 公式注入（以 =/+/-/@/制表符开头时前置单引号）
+      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+      return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe
+    }
     const header = ["name", "requests", "input", "output", "cache_rate", "cost", "share"]
     const lines = rows.map((r) =>
-      [r.name, r.requests, r.input, r.output, `${r.cacheRate.toFixed(1)}%`, r.cost, `${r.pct}%`].join(","),
+      [r.name, r.requests, r.input, r.output, `${r.cacheRate.toFixed(1)}%`, r.cost, `${r.pct}%`]
+        .map(escapeCsvCell)
+        .join(","),
     )
-    const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv" })
+    const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8" })
     const url = URL.createObjectURL(blob)
     const a = document.createElement("a")
     a.href = url
     a.download = `usage-${group}.csv`
     a.click()
-    URL.revokeObjectURL(url)
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
   }
 
   return (

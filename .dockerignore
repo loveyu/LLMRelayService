@@ -6,3 +6,6 @@ dist
 .env
 .local
 scripts
+# Cargo build artifacts are huge; only the release binary is COPYed into the image
+rust-proxy/target
+!rust-proxy/target/release/rust-proxy

@@ -36,7 +36,7 @@ function CenteredShell({
 export function LoginView({
   onLogin,
 }: {
-  onLogin: (password: string) => Promise<void>
+  onLogin: (password: string, remember: boolean) => Promise<void>
 }) {
   const [password, setPassword] = useState("")
   const [show, setShow] = useState(false)
@@ -121,7 +121,7 @@ export function LoginView({
               setSubmitting(true)
               setError("")
               try {
-                await onLogin(password)
+                await onLogin(password, remember)
               } catch (nextError) {
                 setError(nextError instanceof Error ? nextError.message : String(nextError))
               } finally {

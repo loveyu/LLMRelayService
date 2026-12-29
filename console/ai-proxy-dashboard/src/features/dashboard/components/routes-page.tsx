@@ -1123,13 +1123,23 @@ export function RoutesPage({
   }, [load])
 
   useEffect(() => {
-    const interval = window.setInterval(() => {
+    if (activeTab !== "failover") return
+    let active = true
+    const poll = () => {
+      if (document.hidden) return
       void fetchRateLimitCooldowns()
-        .then((data) => setRateLimitCooldowns(data.cooldowns))
+        .then((data) => { if (active) setRateLimitCooldowns(data.cooldowns) })
         .catch(() => undefined)
-    }, 5_000)
-    return () => window.clearInterval(interval)
-  }, [])
+    }
+    poll()
+    const interval = window.setInterval(poll, 5_000)
+    document.addEventListener("visibilitychange", poll)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+      document.removeEventListener("visibilitychange", poll)
+    }
+  }, [activeTab])
 
   const handleClearCooldown = async (channel?: string, model?: string) => {
     const entryKey = channel && model ? `${channel}\u0000${model}` : "*"
@@ -1225,6 +1235,10 @@ export function RoutesPage({
   }
 
   const handleDelete = async (id: number) => {
+    const targetAlias = aliases?.find((a) => a.id === id)
+    if (!window.confirm(`确认删除模型别名${targetAlias ? `「${targetAlias.alias}」` : ""}？删除后使用该别名的请求将立即失效。`)) {
+      return
+    }
     try {
       setDeletingId(id)
       await deleteModelAlias(id)

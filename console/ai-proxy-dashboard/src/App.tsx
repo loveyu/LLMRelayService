@@ -1,19 +1,7 @@
-import { useCallback, useEffect, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useState } from "react"
 
 import { fetchSession, login, logout } from "@/features/dashboard/api"
-import { DashboardPage } from "@/features/dashboard/components/dashboard-page"
-import { DetailPage } from "@/features/dashboard/components/detail-page"
-import { ApiDocsPage } from "@/features/dashboard/components/api-docs-page"
-import { KeysPage } from "@/features/dashboard/components/keys-page"
-import { LogsPage } from "@/features/dashboard/components/logs-page"
 import { NavBar } from "@/features/dashboard/components/nav-bar"
-import { ProvidersPage } from "@/features/dashboard/components/providers-page"
-import { ConcurrencyRulesPage } from "@/features/dashboard/components/concurrency-rules-page"
-import { ModelsPage } from "@/features/dashboard/components/models-page"
-import { RoutesPage } from "@/features/dashboard/components/routes-page"
-import { RustProxyPage } from "@/features/dashboard/components/rust-proxy-page"
-import { SettingsPage } from "@/features/dashboard/components/settings-page"
-import { UsagePage } from "@/features/dashboard/components/usage-page"
 import {
   DisabledView,
   LoadingView,
@@ -23,6 +11,20 @@ import {
 import { useHashRoute } from "@/features/dashboard/hooks/use-hash-route"
 import { useLayoutWidth } from "@/hooks/use-layout-width"
 import type { ConsoleSession } from "@/features/dashboard/types"
+
+// 按路由懒加载页面，避免登录页和轻量页面首屏下载 CodeMirror / Recharts 等重依赖
+const DashboardPage = lazy(() => import("@/features/dashboard/components/dashboard-page").then((m) => ({ default: m.DashboardPage })))
+const DetailPage = lazy(() => import("@/features/dashboard/components/detail-page").then((m) => ({ default: m.DetailPage })))
+const ApiDocsPage = lazy(() => import("@/features/dashboard/components/api-docs-page").then((m) => ({ default: m.ApiDocsPage })))
+const KeysPage = lazy(() => import("@/features/dashboard/components/keys-page").then((m) => ({ default: m.KeysPage })))
+const LogsPage = lazy(() => import("@/features/dashboard/components/logs-page").then((m) => ({ default: m.LogsPage })))
+const ProvidersPage = lazy(() => import("@/features/dashboard/components/providers-page").then((m) => ({ default: m.ProvidersPage })))
+const ConcurrencyRulesPage = lazy(() => import("@/features/dashboard/components/concurrency-rules-page").then((m) => ({ default: m.ConcurrencyRulesPage })))
+const ModelsPage = lazy(() => import("@/features/dashboard/components/models-page").then((m) => ({ default: m.ModelsPage })))
+const RoutesPage = lazy(() => import("@/features/dashboard/components/routes-page").then((m) => ({ default: m.RoutesPage })))
+const RustProxyPage = lazy(() => import("@/features/dashboard/components/rust-proxy-page").then((m) => ({ default: m.RustProxyPage })))
+const SettingsPage = lazy(() => import("@/features/dashboard/components/settings-page").then((m) => ({ default: m.SettingsPage })))
+const UsagePage = lazy(() => import("@/features/dashboard/components/usage-page").then((m) => ({ default: m.UsagePage })))
 
 export function App() {
   const [session, setSession] = useState<ConsoleSession | null>(null)
@@ -52,8 +54,8 @@ export function App() {
     }))
   }, [])
 
-  const handleLogin = useCallback(async (password: string) => {
-    await login(password)
+  const handleLogin = useCallback(async (password: string, remember = true) => {
+    await login(password, remember)
     setSession({ enabled: true, authenticated: true })
   }, [])
 
@@ -173,7 +175,9 @@ export function App() {
             activePage === "monitor" ? "" : "px-3 py-3 sm:px-5 sm:py-5 lg:px-8 lg:py-7"
           }`}
         >
-          {renderPage()}
+          <Suspense fallback={<div className="p-6 text-sm text-muted-foreground">加载中...</div>}>
+            {renderPage()}
+          </Suspense>
         </div>
       </main>
     </div>

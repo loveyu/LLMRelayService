@@ -752,7 +752,7 @@ async function validateConcurrencyRuleBinding(entry: ConfigEntry): Promise<void>
 }
 
 function restoreProviderConfigs(snapshot: Record<string, ConfigEntry>): void {
-  providerConfigs = snapshot;
+  setProviderConfigs(snapshot);
   providerConfigsLoaded = true;
 }
 

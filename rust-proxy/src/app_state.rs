@@ -21,6 +21,8 @@ fn build_http_client(connect_timeout_ms: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(connect_timeout_ms))
         .timeout(std::time::Duration::from_secs(UPSTREAM_TOTAL_TIMEOUT_SECS))
+        // 禁止自动跟随上游重定向，避免恶意 302 触发内网 SSRF 或跨站泄露 x-api-key
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Failed to create HTTP client")
 }
@@ -109,8 +111,13 @@ impl AppState {
         self.config_synced_notify.notify_waiters();
     }
 
-    pub async fn wait_for_config_sync(&self) {
-        wait_for_config_sync_state(&self.config_synced, &self.config_synced_notify).await;
+    pub async fn wait_for_config_sync_timeout(&self, timeout: std::time::Duration) -> bool {
+        tokio::time::timeout(
+            timeout,
+            wait_for_config_sync_state(&self.config_synced, &self.config_synced_notify),
+        )
+        .await
+        .is_ok()
     }
 
     pub async fn upstream_http_client(&self) -> reqwest::Client {

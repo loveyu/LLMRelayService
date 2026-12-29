@@ -81,6 +81,9 @@ export const consoleRequests = pgTable('console_requests', {
   routePrefixIdx: index('idx_console_requests_route_prefix').on(table.routePrefix, table.createdAt),
   responseModelIdx: index('idx_console_requests_response_model').on(table.responseModel, table.createdAt),
   apiKeyIdIdx: index('idx_console_requests_api_key_id').on(table.apiKeyId),
+  apiKeyNameIdx: index('idx_console_requests_api_key_name').on(table.apiKeyName, table.createdAt),
+  responseStatusIdx: index('idx_console_requests_response_status').on(table.responseStatus, table.createdAt),
+  totalTokensIdx: index('idx_console_requests_total_tokens').on(table.totalTokens),
 }));
 
 export const consoleApiKeys = pgTable('console_api_keys', {
@@ -146,7 +149,6 @@ export const modelAliases = pgTable('model_aliases', {
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 }, (table) => ({
-  aliasIdx: index('idx_model_aliases_alias').on(table.alias),
   createdAtIdx: index('idx_model_aliases_created_at').on(table.createdAt),
 }));
 

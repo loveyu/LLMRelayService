@@ -40,6 +40,115 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 ];
 
 const CLIENT_CLOSED_REQUEST_STATUS: u16 = 499;
+const CONFIG_SYNC_WAIT_TIMEOUT_SECS: u64 = 15;
+const MAX_NON_STREAM_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IPC_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHED_ERROR_BYTES: usize = 4 * 1024 * 1024;
+
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "api-key",
+    "x-auth-token",
+    "cookie",
+    "set-cookie",
+    "proxy-authorization",
+];
+
+fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_HEADERS.contains(&lower.as_str())
+}
+
+fn strip_url_query(raw: &str) -> &str {
+    raw.split('?').next().unwrap_or(raw)
+}
+
+fn truncate_ipc_payload(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() <= MAX_IPC_PAYLOAD_BYTES {
+        return Some(String::from_utf8_lossy(bytes).into_owned());
+    }
+    let slice = &bytes[..MAX_IPC_PAYLOAD_BYTES];
+    Some(format!(
+        "{}\n...[truncated {} bytes]",
+        String::from_utf8_lossy(slice),
+        bytes.len() - MAX_IPC_PAYLOAD_BYTES
+    ))
+}
+
+fn truncate_ipc_string(text: &str) -> String {
+    if text.len() <= MAX_IPC_PAYLOAD_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_IPC_PAYLOAD_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...[truncated {} bytes]", &text[..end], text.len() - end)
+}
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("upstream response exceeded {max_bytes} bytes limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+/// 为流式响应增加逐 chunk 空闲超时保护，防止僵死上游永久占用连接与并发槽位。
+struct IdleTimeoutStream<S> {
+    inner: S,
+    idle_timeout: Option<std::time::Duration>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> IdleTimeoutStream<S> {
+    fn new(inner: S, idle_timeout_ms: u64) -> Self {
+        let idle_timeout =
+            (idle_timeout_ms > 0).then(|| std::time::Duration::from_millis(idle_timeout_ms));
+        let sleep = idle_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+        Self { inner, idle_timeout, sleep }
+    }
+}
+
+impl<S, E> futures::Stream for IdleTimeoutStream<S>
+where
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    type Item = Result<Bytes, String>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let (Some(dur), Some(sleep)) = (self.idle_timeout, self.sleep.as_mut()) {
+                    sleep.as_mut().reset(tokio::time::Instant::now() + dur);
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err.to_string()))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => {
+                if let Some(sleep) = self.sleep.as_mut()
+                    && sleep.as_mut().poll(cx).is_ready()
+                {
+                    return Poll::Ready(Some(Err("upstream stream idle timeout".to_string())));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
 
 /// 将并发 permit 绑定到下游 body 的生命周期；SSE 直到客户端/上游关闭才释放槽位。
 struct ReleaseConcurrencyBody {
@@ -129,24 +238,31 @@ fn build_forward_headers(
 
     for (key, value) in original_headers.iter() {
         let lower = key.as_str().to_lowercase();
-        if hop_by_hop.contains(&lower) {
+        // 剥离 hop-by-hop 头及客户端侧鉴权/Cookie，避免渠道未配 auth 时把网关密钥或 Cookie 发给上游
+        if hop_by_hop.contains(&lower)
+            || matches!(lower.as_str(), "authorization" | "x-api-key" | "cookie")
+        {
             continue;
         }
-        if let Ok(v) = value.to_str() {
-            let _ = fwd.insert(
-                reqwest::header::HeaderName::from_bytes(key.as_str().as_bytes()).unwrap(),
-                reqwest::header::HeaderValue::from_str(v).unwrap(),
-            );
+        if let Ok(v) = value.to_str()
+            && let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(key.as_str().as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            )
+        {
+            let _ = fwd.insert(name, val);
         }
     }
 
     if let (Some(header), Some(value)) = (&route.auth_header, &route.auth_value) {
-        fwd.remove("authorization");
-        fwd.remove("x-api-key");
-        let _ = fwd.insert(
-            reqwest::header::HeaderName::from_bytes(header.as_bytes()).unwrap(),
-            reqwest::header::HeaderValue::from_str(value).unwrap(),
-        );
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(header.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            let _ = fwd.insert(name, val);
+        } else {
+            warn!("Invalid upstream auth header/value configured for {}", route.channel_name);
+        }
     }
 
     fwd
@@ -155,7 +271,20 @@ fn build_forward_headers(
 fn redacted_headers(headers: &HeaderMap) -> Value {
     let mut values = Map::new();
     for (name, value) in headers {
-        let value = if matches!(name.as_str(), "authorization" | "x-api-key") {
+        let value = if is_sensitive_header(name.as_str()) {
+            "[REDACTED]".to_string()
+        } else {
+            String::from_utf8_lossy(value.as_bytes()).into_owned()
+        };
+        values.insert(name.to_string(), Value::String(value));
+    }
+    Value::Object(values)
+}
+
+fn redacted_reqwest_headers(headers: &reqwest::header::HeaderMap) -> Value {
+    let mut values = Map::new();
+    for (name, value) in headers {
+        let value = if is_sensitive_header(name.as_str()) {
             "[REDACTED]".to_string()
         } else {
             String::from_utf8_lossy(value.as_bytes()).into_owned()
@@ -202,7 +331,13 @@ async fn proxy_handler_inner(
     created_at: u64,
     disconnect_guard: &ClientDisconnectLogGuard,
 ) -> Result<Response, StatusCode> {
-    state.wait_for_config_sync().await;
+    if !state
+        .wait_for_config_sync_timeout(std::time::Duration::from_secs(CONFIG_SYNC_WAIT_TIMEOUT_SECS))
+        .await
+    {
+        warn!("Timed out waiting for initial config sync from TS bridge");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     let _t_start = Instant::now();
 
@@ -210,22 +345,30 @@ async fn proxy_handler_inner(
     let search = uri.query().unwrap_or("");
 
     let (stripped_path, forced_type) = routing::parse_type_forced_prefix(pathname);
-    let model = if method == Method::POST { extract_model_from_body(&body) } else { String::new() };
+    let (model, client_requested_stream) = if method == Method::POST {
+        extract_model_and_stream_from_body(&body)
+    } else {
+        (String::new(), false)
+    };
 
-    // Resolve initial route
-    let rt = state.routing.read().await;
-    let initial_route = resolve_route(
-        &stripped_path,
-        search,
-        &model,
-        forced_type.clone(),
-        &rt.providers,
-        &rt.aliases,
-    );
-    let failover_policy = rt.failover.clone();
-    let api_keys = rt.api_keys.clone();
-    let gateway_key = state.gateway_admin_key.clone();
-    drop(rt);
+    // Resolve initial route & authenticate under the read lock without cloning full api_keys map
+    let (initial_route, failover_policy, timeouts, auth_outcome) = {
+        let rt = state.routing.read().await;
+        let initial_route = resolve_route(
+            &stripped_path,
+            search,
+            &model,
+            forced_type.clone(),
+            &rt.providers,
+            &rt.aliases,
+        );
+        let failover_policy = rt.failover.clone();
+        let timeouts = rt.timeouts.clone();
+        let auth_outcome = initial_route
+            .as_ref()
+            .map(|r| auth::authenticate(&headers, r, &state.gateway_admin_key, &rt.api_keys));
+        (initial_route, failover_policy, timeouts, auth_outcome)
+    };
 
     let initial_route = match initial_route {
         Some(r) => r,
@@ -236,7 +379,6 @@ async fn proxy_handler_inner(
             warn!(
                 method = %method,
                 path = pathname,
-                query = search,
                 model,
                 headers = %headers,
                 body_preview = %body_preview,
@@ -247,7 +389,7 @@ async fn proxy_handler_inner(
     };
 
     // Authenticate
-    let auth_result = match auth::authenticate(&headers, &initial_route, &gateway_key, &api_keys) {
+    let auth_result = match auth_outcome.expect("route exists") {
         Ok(a) => a,
         Err((status, msg)) => {
             warn!("Auth failed: {msg}");
@@ -353,7 +495,9 @@ async fn proxy_handler_inner(
                 search,
                 request_type.clone(),
                 &stripped_path,
-            ) {
+            )
+            .await
+            {
                 let current = state.concurrency_limits.current(&rule.id);
                 failover_reason = Some(format!(
                     "并发规则已满：渠道 {}，模型 {}，规则 {}，当前 {}/{}",
@@ -455,7 +599,9 @@ async fn proxy_handler_inner(
                 search,
                 request_type.clone(),
                 &stripped_path,
-            ) {
+            )
+            .await
+            {
                 let label = describe_route(&route);
                 if !failed_route_chain.contains(&label) {
                     failed_route_chain.push(label);
@@ -554,7 +700,9 @@ async fn proxy_handler_inner(
                 search,
                 request_type.clone(),
                 &stripped_path,
-            ) {
+            )
+            .await
+            {
                 // 还有其他可用路由:真正跳过冷却中的渠道,记录 failover 轨迹。
                 let label = describe_route(&route);
                 if !failed_route_chain.contains(&label) {
@@ -686,7 +834,9 @@ async fn proxy_handler_inner(
                     search,
                     request_type.clone(),
                     &stripped_path,
-                ) {
+                )
+                .await
+                {
                     retry_count = 0;
                     continue;
                 }
@@ -728,10 +878,17 @@ async fn proxy_handler_inner(
             upstream_req = upstream_req.body(request_body.clone());
         }
 
-        let timeout_ms = select_first_byte_timeout(&route, pathname, &state);
+        let timeout_ms =
+            select_first_byte_timeout(&route, pathname, client_requested_stream, &timeouts);
         let timeout_dur = std::time::Duration::from_millis(timeout_ms);
 
-        info!("Proxying {} {} → {} ({})", method, pathname, route.target_url, route.channel_name,);
+        info!(
+            "Proxying {} {} → {} ({})",
+            method,
+            pathname,
+            strip_url_query(&route.target_url),
+            route.channel_name,
+        );
 
         // Failover perspective for this attempt (matches TS `index.ts`):
         // a fallback route (attempt_index > 0) records the initial route as failover_from.
@@ -815,21 +972,13 @@ async fn proxy_handler_inner(
                         &route,
                         converting_responses,
                         &model,
-                        0,
+                        timeouts.response_idle_timeout_ms,
                         created_at,
                     )
                     .await;
                     let t_total = t_total.elapsed();
 
-                    let rh = serde_json::to_value(
-                        resp_hdrs
-                            .iter()
-                            .map(|(k, v)| {
-                                (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())
-                            })
-                            .collect::<std::collections::HashMap<_, _>>(),
-                    )
-                    .unwrap_or_default();
+                    let rh = redacted_reqwest_headers(&resp_hdrs);
 
                     let result = match result {
                         Ok(r) => r,
@@ -860,8 +1009,6 @@ async fn proxy_handler_inner(
                     let first_chunk = created_at.checked_add(ttfb_ms);
                     let stop_reason = body_content.as_deref().and_then(extract_stop_reason);
                     {
-                        let ipc = state.ipc.clone();
-                        let rid = request_id.clone();
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
@@ -869,30 +1016,27 @@ async fn proxy_handler_inner(
                         let (input_tokens, output_tokens, total_tokens) =
                             extract_token_counts(&usage);
                         let cache = extract_cache_tokens(&usage);
-                        let rm = resp_model.clone();
-                        tokio::spawn(async move {
-                            ipc.send(RustToTsMessage::ResponseLog {
-                                request_id: rid.clone(),
-                                response_status: status,
-                                response_status_text: "OK".to_string(),
-                                response_headers: rh,
-                                response_body_bytes: body_bytes,
-                                first_chunk_at: first_chunk,
-                                first_token_at: first_chunk,
-                                completed_at: Some(now),
-                                has_streaming_content: is_sse_val,
-                                response_model: rm,
-                                stop_reason,
-                                input_tokens,
-                                output_tokens,
-                                total_tokens,
-                                cache_creation_input_tokens: cache.cache_creation,
-                                cache_read_input_tokens: cache.cache_read,
-                                cached_input_tokens: cache.cached,
-                                response_payload: body_content,
-                                disconnect_source: None,
-                                disconnected_at: None,
-                            });
+                        state.ipc.send(RustToTsMessage::ResponseLog {
+                            request_id: request_id.clone(),
+                            response_status: status,
+                            response_status_text: "OK".to_string(),
+                            response_headers: rh,
+                            response_body_bytes: body_bytes,
+                            first_chunk_at: first_chunk,
+                            first_token_at: first_chunk,
+                            completed_at: Some(now),
+                            has_streaming_content: is_sse_val,
+                            response_model: resp_model.clone(),
+                            stop_reason,
+                            input_tokens,
+                            output_tokens,
+                            total_tokens,
+                            cache_creation_input_tokens: cache.cache_creation,
+                            cache_read_input_tokens: cache.cache_read,
+                            cached_input_tokens: cache.cached,
+                            response_payload: body_content.as_deref().map(truncate_ipc_string),
+                            disconnect_source: None,
+                            disconnected_at: None,
                         });
                     }
                     // SSE stream observer: wait for stream to complete, then send supplemental log with usage data
@@ -902,9 +1046,12 @@ async fn proxy_handler_inner(
                         let hdrs = resp_hdrs.clone();
                         tokio::spawn(async move {
                             handle.notify.notified().await;
-                            if let Ok(mut guard) = handle.observer.try_lock()
-                                && let Some(obs) = guard.take()
-                            {
+                            let obs_opt = {
+                                let mut guard =
+                                    handle.observer.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.take()
+                            };
+                            if let Some(obs) = obs_opt {
                                 let usage = obs.parse_usage();
                                 let body_text = obs.body_text();
                                 let disconnect_source =
@@ -1055,7 +1202,9 @@ async fn proxy_handler_inner(
                         search,
                         request_type.clone(),
                         &stripped_path,
-                    ) {
+                    )
+                    .await
+                    {
                         if let Ok(cached) = captured {
                             last_upstream_error = Some(cached);
                         }
@@ -1137,8 +1286,9 @@ async fn proxy_handler_inner(
                 };
             }
             Ok(Err(e)) => {
-                let is_connect_error = e.is_connect();
-                let is_timeout = e.is_timeout();
+                let safe_err = e.without_url();
+                let is_connect_error = safe_err.is_connect();
+                let is_timeout = safe_err.is_timeout();
                 if initial_response_status.is_none() {
                     initial_response_status = Some(if is_timeout { 504 } else { 502 });
                     initial_response_status_text = Some(
@@ -1150,11 +1300,11 @@ async fn proxy_handler_inner(
                     );
                 }
                 let trigger = if is_connect_error {
-                    FailoverTrigger::ConnectError(e.to_string())
+                    FailoverTrigger::ConnectError(safe_err.to_string())
                 } else if is_timeout {
                     FailoverTrigger::Timeout
                 } else {
-                    FailoverTrigger::NetworkError(e.to_string())
+                    FailoverTrigger::NetworkError(safe_err.to_string())
                 };
                 if is_connect_error {
                     let opened = state
@@ -1202,13 +1352,15 @@ async fn proxy_handler_inner(
                         search,
                         request_type.clone(),
                         &stripped_path,
-                    ) {
+                    )
+                    .await
+                    {
                         retry_count = 0;
                         continue;
                     }
                 }
 
-                warn!("Upstream error: {e}");
+                warn!("Upstream error: {safe_err}");
                 if let Some(cached) = last_upstream_error.as_ref() {
                     // 本渠道只出了网络错误,但链上曾收到过真实 HTTP 响应:回传它。
                     return Ok(return_cached_upstream_error(
@@ -1226,7 +1378,7 @@ async fn proxy_handler_inner(
                     502,
                     "BAD_GATEWAY",
                     serde_json::json!({}),
-                    Some(format!("连接上游失败: {e}")),
+                    Some(format!("连接上游失败: {safe_err}")),
                     0,
                     None,
                     Some("upstream"),
@@ -1272,7 +1424,9 @@ async fn proxy_handler_inner(
                         search,
                         request_type.clone(),
                         &stripped_path,
-                    ) {
+                    )
+                    .await
+                    {
                         retry_count = 0;
                         continue;
                     }
@@ -1307,7 +1461,7 @@ async fn proxy_handler_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn advance_to_next_route(
+async fn advance_to_next_route(
     active_routes: &mut Vec<RouteResult>,
     attempt_index: &mut usize,
     policy: &crate::config::GatewayFailoverPolicy,
@@ -1329,6 +1483,7 @@ fn advance_to_next_route(
             request_type,
             stripped_path,
         )
+        .await
     {
         *attempt_index += 1;
         return true;
@@ -1337,7 +1492,7 @@ fn advance_to_next_route(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_add_fallbacks(
+async fn try_add_fallbacks(
     active_routes: &mut Vec<RouteResult>,
     policy: &crate::config::GatewayFailoverPolicy,
     model: &str,
@@ -1359,7 +1514,7 @@ fn try_add_fallbacks(
     }
     let remaining_fallbacks = max_fallbacks - already_added;
 
-    let rt = state.routing.try_read().expect("Routing lock");
+    let rt = state.routing.read().await;
     let existing: HashSet<_> = active_routes.iter().map(|r| r.channel_name.clone()).collect();
 
     // 1) Virtual model / same-model fallback: resolve by model name
@@ -1415,7 +1570,11 @@ fn try_add_fallbacks(
     let mut new_routes = Vec::new();
     for r in candidates {
         let key = r.channel_name.clone();
-        let candidate_model = rate_limit_cooldown::route_model(r.resolved_model.as_deref(), model);
+        // 与主循环保持一致：优先使用 upstream_request_model 作为冷却键
+        let candidate_model = rate_limit_cooldown::route_model(
+            r.upstream_request_model.as_deref().or(r.resolved_model.as_deref()),
+            model,
+        );
         let cooling_down = state
             .rate_limit_cooldowns
             .remaining(
@@ -1470,7 +1629,7 @@ async fn build_response(
     route: &RouteResult,
     converting_responses: bool,
     responses_model: &str,
-    _idle_timeout_ms: u64,
+    idle_timeout_ms: u64,
     created_at: u64,
 ) -> Result<ResponseWithUsage, BuildResponseError> {
     let status = StatusCode::from_u16(upstream_resp.status().as_u16())
@@ -1515,10 +1674,9 @@ async fn build_response(
 
     if converting_responses && !is_sse {
         // Non-streaming chat completions → Responses
-        let body_bytes = upstream_resp
-            .bytes()
+        let body_bytes = read_bounded_bytes(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
             .await
-            .map_err(|error| BuildResponseError::UpstreamDisconnected(error.to_string()))?;
+            .map_err(BuildResponseError::UpstreamDisconnected)?;
         let len = body_bytes.len() as u64;
         let converted = crate::responses::convert_chat_to_responses(&body_bytes)
             .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -1540,7 +1698,7 @@ async fn build_response(
     if let Some(rw) = rewriter {
         if converting_responses && is_sse {
             let observer_handle = SseObserverHandle::new(created_at);
-            let raw_stream = upstream_resp.bytes_stream();
+            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
             let conv = ChatSseToResponsesSse::new(responses_model);
             let sse_stream = ResponsesSseStream::new(raw_stream, conv);
             let observed = ObservingSseStream::new(sse_stream, observer_handle.clone());
@@ -1559,7 +1717,7 @@ async fn build_response(
 
         if is_sse {
             let observer_handle = SseObserverHandle::new(created_at);
-            let raw_stream = upstream_resp.bytes_stream();
+            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
             let body_stream = ModelRewriteStream::new(raw_stream, rw);
             let observed = ObservingSseStream::new(body_stream, observer_handle.clone());
             let response = response_builder
@@ -1574,11 +1732,10 @@ async fn build_response(
             });
         }
 
-        // Non-SSE with model rewriter: read full body, rewrite, extract usage
-        let body_bytes = upstream_resp
-            .bytes()
+        // Non-SSE with model rewriter: read bounded body, rewrite, extract usage
+        let body_bytes = read_bounded_bytes(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
             .await
-            .map_err(|error| BuildResponseError::UpstreamDisconnected(error.to_string()))?;
+            .map_err(BuildResponseError::UpstreamDisconnected)?;
         let len = body_bytes.len() as u64;
         let rewritten = rw.rewrite_chunk(&String::from_utf8_lossy(&body_bytes));
         let usage = extract_usage(&rewritten);
@@ -1595,7 +1752,7 @@ async fn build_response(
     } else {
         if converting_responses && is_sse {
             let observer_handle = SseObserverHandle::new(created_at);
-            let raw_stream = upstream_resp.bytes_stream();
+            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
             let conv = ChatSseToResponsesSse::new(responses_model);
             let sse_stream = ResponsesSseStream::new(raw_stream, conv);
             let observed = ObservingSseStream::new(sse_stream, observer_handle.clone());
@@ -1614,8 +1771,8 @@ async fn build_response(
 
         if is_sse {
             let observer_handle = SseObserverHandle::new(created_at);
-            let body_stream =
-                ObservingSseStream::new(upstream_resp.bytes_stream(), observer_handle.clone());
+            let raw_stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout_ms);
+            let body_stream = ObservingSseStream::new(raw_stream, observer_handle.clone());
             let response = response_builder
                 .body(Body::from_stream(body_stream))
                 .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -1628,16 +1785,15 @@ async fn build_response(
             });
         }
 
-        // Non-SSE: read full body, extract usage
-        let body_bytes = upstream_resp
-            .bytes()
+        // Non-SSE: read bounded body, extract usage
+        let body_bytes = read_bounded_bytes(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
             .await
-            .map_err(|error| BuildResponseError::UpstreamDisconnected(error.to_string()))?;
+            .map_err(BuildResponseError::UpstreamDisconnected)?;
         let len = body_bytes.len() as u64;
         let body_str = String::from_utf8_lossy(&body_bytes).to_string();
         let usage = extract_usage(&body_str);
         let response = response_builder
-            .body(Body::from(body_bytes.to_vec()))
+            .body(Body::from(body_bytes))
             .map_err(|_| BuildResponseError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
         Ok(ResponseWithUsage {
             response,
@@ -1718,9 +1874,10 @@ impl<S> ModelRewriteStream<S> {
     }
 }
 
-impl<S> futures::Stream for ModelRewriteStream<S>
+impl<S, E> futures::Stream for ModelRewriteStream<S>
 where
-    S: futures::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
 {
     type Item = Result<Bytes, axum::Error>;
 
@@ -1745,7 +1902,7 @@ where
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(axum::Error::new(e))));
+                    return Poll::Ready(Some(Err(axum::Error::new(e.to_string()))));
                 }
                 Poll::Ready(None) => {
                     self.drained = true;
@@ -1773,9 +1930,10 @@ impl<S> ResponsesSseStream<S> {
     }
 }
 
-impl<S> futures::Stream for ResponsesSseStream<S>
+impl<S, E> futures::Stream for ResponsesSseStream<S>
 where
-    S: futures::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
 {
     type Item = Result<Bytes, axum::Error>;
 
@@ -1791,7 +1949,7 @@ where
                     self.pending = events.into_iter();
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(axum::Error::new(e))));
+                    return Poll::Ready(Some(Err(axum::Error::new(e.to_string()))));
                 }
                 Poll::Ready(None) => {
                     let events = self.converter.finish();
@@ -1822,22 +1980,32 @@ fn resolve_route(
     routes.into_iter().next()
 }
 
-fn extract_model_from_body(body: &[u8]) -> String {
+fn extract_model_and_stream_from_body(body: &[u8]) -> (String, bool) {
     if body.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|v| v.get("model")?.as_str().map(String::from))
+        .map(|v| {
+            let model = v.get("model").and_then(|m| m.as_str()).unwrap_or_default().to_string();
+            let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+            (model, stream)
+        })
         .unwrap_or_default()
 }
 
-fn select_first_byte_timeout(_route: &RouteResult, pathname: &str, state: &AppState) -> u64 {
-    let rt = state.routing.try_read().expect("Routing lock");
+fn select_first_byte_timeout(
+    _route: &RouteResult,
+    pathname: &str,
+    is_stream: bool,
+    timeouts: &crate::config::GatewayTimeoutSettings,
+) -> u64 {
     if pathname.contains("/images/generations") {
-        rt.timeouts.image_first_byte_timeout_ms
+        timeouts.image_first_byte_timeout_ms
+    } else if is_stream {
+        timeouts.stream_first_byte_timeout_ms
     } else {
-        rt.timeouts.stream_first_byte_timeout_ms
+        timeouts.default_first_byte_timeout_ms
     }
 }
 
@@ -1875,18 +2043,12 @@ impl CachedUpstreamError {
     async fn capture(upstream_resp: reqwest::Response) -> Result<Self, String> {
         let status = upstream_resp.status();
         let headers = upstream_resp.headers().clone();
-        let body = upstream_resp.bytes().await.map_err(|e| e.to_string())?;
+        let body = read_bounded_bytes(upstream_resp, MAX_CACHED_ERROR_BYTES).await?;
         Ok(Self { status, headers, body })
     }
 
     fn headers_json(&self) -> Value {
-        serde_json::to_value(
-            self.headers
-                .iter()
-                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect::<std::collections::HashMap<_, _>>(),
-        )
-        .unwrap_or_default()
+        redacted_headers(&self.headers)
     }
 
     fn body_content(&self) -> String {
@@ -1948,26 +2110,17 @@ fn emit_initial_rate_limit_snapshot(
     forwarded_body: &[u8],
     response: &CachedUpstreamError,
 ) {
-    let headers = serde_json::to_value(
-        forward_headers
-            .iter()
-            .map(|(key, value)| {
-                (key.as_str().to_string(), value.to_str().unwrap_or("").to_string())
-            })
-            .collect::<std::collections::HashMap<_, _>>(),
-    )
-    .unwrap_or_default();
+    let headers = redacted_reqwest_headers(forward_headers);
     state.ipc.send(RustToTsMessage::InitialRateLimitSnapshot {
         request_id: request_id.to_string(),
         route_prefix: route.channel_name.clone(),
-        target_url: target_url.to_string(),
+        target_url: strip_url_query(target_url).to_string(),
         request_model: request_model.to_string(),
-        forwarded_payload: (!forwarded_body.is_empty())
-            .then(|| String::from_utf8_lossy(forwarded_body).to_string()),
+        forwarded_payload: truncate_ipc_payload(forwarded_body),
         forward_headers: headers,
         response_headers: response.headers_json(),
-        response_payload: Some(response.body_content()),
-        response_payload_truncated: false,
+        response_payload: Some(truncate_ipc_string(&response.body_content())),
+        response_payload_truncated: response.body.len() > MAX_IPC_PAYLOAD_BYTES,
     });
 }
 
@@ -2001,36 +2154,16 @@ fn send_request_log(
     let rid = request_id.to_string();
     let m = method.to_string();
     let p = pathname.to_string();
-    let fu = uri.to_string();
-    let tu = route.target_url.clone();
+    let fu = strip_url_query(&uri.to_string()).to_string();
+    let tu = strip_url_query(&route.target_url).to_string();
     let rp = route.channel_name.clone();
     let rm = model.to_string();
     let urm = upstream_request_model.to_string();
     let ut = format!("{:?}", route.upstream_type).to_lowercase();
-    let oh = serde_json::to_value(
-        headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect::<std::collections::HashMap<_, _>>(),
-    )
-    .unwrap_or_default();
-    let fh = serde_json::to_value(
-        fwd_headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect::<std::collections::HashMap<_, _>>(),
-    )
-    .unwrap_or_default();
-    let fp = if forwarded_body.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(forwarded_body).to_string())
-    };
-    let op = if original_body.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(original_body).to_string())
-    };
+    let oh = redacted_headers(headers);
+    let fh = redacted_reqwest_headers(fwd_headers);
+    let fp = truncate_ipc_payload(forwarded_body);
+    let op = truncate_ipc_payload(original_body);
 
     // `send` 仅写入无界 mpsc 队列，不会阻塞请求；同步入队可保证多次 retry/fallback
     // 的 request_log 顺序稳定，避免旧 attempt 覆盖新 attempt 的路由与首次状态。
@@ -2088,34 +2221,29 @@ fn emit_terminal_response_log(
     let stop_reason = body_content.as_deref().and_then(extract_stop_reason);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
 
-    let ipc = state.ipc.clone();
-    let rid = request_id.to_string();
-    let stext = status_text.to_string();
     let disconnect_source = disconnect_source.map(ToString::to_string);
     let disconnected_at = disconnect_source.as_ref().map(|_| now);
-    tokio::spawn(async move {
-        ipc.send(RustToTsMessage::ResponseLog {
-            request_id: rid,
-            response_status: status,
-            response_status_text: stext,
-            response_headers,
-            response_body_bytes: body_bytes,
-            first_chunk_at: Some(created_at),
-            first_token_at: Some(created_at),
-            completed_at: Some(now),
-            has_streaming_content: false,
-            response_model,
-            stop_reason,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            cache_creation_input_tokens: cache.cache_creation,
-            cache_read_input_tokens: cache.cache_read,
-            cached_input_tokens: cache.cached,
-            response_payload: body_content,
-            disconnect_source,
-            disconnected_at,
-        });
+    state.ipc.send(RustToTsMessage::ResponseLog {
+        request_id: request_id.to_string(),
+        response_status: status,
+        response_status_text: status_text.to_string(),
+        response_headers,
+        response_body_bytes: body_bytes,
+        first_chunk_at: Some(created_at),
+        first_token_at: Some(created_at),
+        completed_at: Some(now),
+        has_streaming_content: false,
+        response_model,
+        stop_reason,
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cache_creation_input_tokens: cache.cache_creation,
+        cache_read_input_tokens: cache.cache_read,
+        cached_input_tokens: cache.cached,
+        response_payload: body_content.as_deref().map(truncate_ipc_string),
+        disconnect_source,
+        disconnected_at,
     });
 }
 
@@ -2241,10 +2369,10 @@ mod tests {
 
     /// /v1/responses 请求的 fallback 候选必须排除 responsesMode=disabled 的渠道,
     /// 否则唯一可用渠道冷却/失败时会把请求转发给只会 501 的渠道。
-    #[test]
-    fn responses_fallback_excludes_disabled_channels() {
+    #[tokio::test]
+    async fn responses_fallback_excludes_disabled_channels() {
         let state = failover_test_state();
-        let policy = state.routing.try_read().expect("Routing lock").failover.clone();
+        let policy = state.routing.read().await.failover.clone();
         let mut active_routes = vec![resolve_initial(&state, "gpt-5")];
 
         let added = try_add_fallbacks(
@@ -2256,7 +2384,8 @@ mod tests {
             "",
             crate::config::UpstreamType::OpenAI,
             "/v1/responses",
-        );
+        )
+        .await;
 
         assert!(added);
         let channels: Vec<&str> = active_routes.iter().map(|r| r.channel_name.as_str()).collect();
@@ -2268,10 +2397,10 @@ mod tests {
     }
 
     /// 非 Responses 端点的请求不受 responsesMode 过滤限制,disabled 渠道仍可作为 fallback。
-    #[test]
-    fn chat_fallback_keeps_disabled_channels() {
+    #[tokio::test]
+    async fn chat_fallback_keeps_disabled_channels() {
         let state = failover_test_state();
-        let policy = state.routing.try_read().expect("Routing lock").failover.clone();
+        let policy = state.routing.read().await.failover.clone();
         let mut active_routes = vec![resolve_initial(&state, "gpt-5")];
 
         let added = try_add_fallbacks(
@@ -2283,7 +2412,8 @@ mod tests {
             "",
             crate::config::UpstreamType::OpenAI,
             "/v1/chat/completions",
-        );
+        )
+        .await;
 
         assert!(added);
         let channels: Vec<&str> = active_routes.iter().map(|r| r.channel_name.as_str()).collect();
@@ -2295,15 +2425,15 @@ mod tests {
 
     /// 全部候选都不可用(disabled 被排除、可用渠道冷却中)时不再添加 fallback,
     /// 调用方应忽略冷却放行最后一个渠道,而不是返回网关自造的 429。
-    #[test]
-    fn responses_fallback_returns_false_when_only_cooldown_free_channel_is_disabled() {
+    #[tokio::test]
+    async fn responses_fallback_returns_false_when_only_cooldown_free_channel_is_disabled() {
         let state = failover_test_state();
         // 把两个支持 Responses 的渠道全部打入 429 冷却(any_model 候选不改写模型名,
         // 冷却按请求模型 gpt-5 查询)
         state.rate_limit_cooldowns.record_429("primary", "gpt-5", Some("30"), true);
         state.rate_limit_cooldowns.record_429("compat", "gpt-5", Some("30"), true);
 
-        let policy = state.routing.try_read().expect("Routing lock").failover.clone();
+        let policy = state.routing.read().await.failover.clone();
         let mut active_routes = vec![resolve_initial(&state, "gpt-5")];
 
         let added = try_add_fallbacks(
@@ -2315,9 +2445,58 @@ mod tests {
             "",
             crate::config::UpstreamType::OpenAI,
             "/v1/responses",
-        );
+        )
+        .await;
 
         assert!(!added, "no usable fallback should be added");
         assert_eq!(active_routes.len(), 1);
+    }
+
+    #[test]
+    fn build_forward_headers_strips_client_auth_and_cookie_even_without_route_auth() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert("authorization", HeaderValue::from_static("Bearer gateway-secret"));
+        incoming.insert("x-api-key", HeaderValue::from_static("gateway-secret"));
+        incoming.insert("cookie", HeaderValue::from_static("CONSOLE_COOKIE_NAME=v1:deadbeef"));
+        incoming.insert("content-type", HeaderValue::from_static("application/json"));
+
+        let route = RouteResult {
+            channel_name: "no-auth".to_string(),
+            upstream_type: crate::config::UpstreamType::OpenAI,
+            target_url: "https://example.com/v1/chat/completions".to_string(),
+            auth_header: None,
+            auth_value: None,
+            resolved_model: Some("gpt-5".to_string()),
+            upstream_request_model: None,
+            virtual_model: None,
+            return_real_model: false,
+            claude_code_compat: false,
+            system_prompt: None,
+            responses_mode: None,
+            concurrency_rule_id: None,
+        };
+
+        let fwd = build_forward_headers(&incoming, &route);
+        assert!(fwd.get("authorization").is_none());
+        assert!(fwd.get("x-api-key").is_none());
+        assert!(fwd.get("cookie").is_none());
+        assert_eq!(fwd.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn redacted_headers_masks_all_sensitive_keys() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
+        headers.insert("x-api-key", HeaderValue::from_static("sk-123"));
+        headers.insert("x-goog-api-key", HeaderValue::from_static("AIza-123"));
+        headers.insert("cookie", HeaderValue::from_static("sid=1"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+
+        let redacted = redacted_headers(&headers);
+        assert_eq!(redacted["authorization"], "[REDACTED]");
+        assert_eq!(redacted["x-api-key"], "[REDACTED]");
+        assert_eq!(redacted["x-goog-api-key"], "[REDACTED]");
+        assert_eq!(redacted["cookie"], "[REDACTED]");
+        assert_eq!(redacted["content-type"], "application/json");
     }
 }

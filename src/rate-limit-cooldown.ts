@@ -59,7 +59,8 @@ export function recordRateLimit429(
     return 0;
   }
 
-  const consecutive429s = (entries.get(entryKey)?.consecutive429s ?? 0) + 1;
+  const existing = entries.get(entryKey);
+  const consecutive429s = existing && existing.expiresAt > now ? existing.consecutive429s + 1 : 1;
   const retryAfterMs = parseRetryAfterMs(retryAfter, now);
   const exponent = Math.min(consecutive429s - 1, 31);
   const exponentialMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, BASE_COOLDOWN_MS * (2 ** exponent));
@@ -81,7 +82,11 @@ export function getRateLimitCooldownRemainingMs(
     return null;
   }
   const entry = entries.get(entryKey);
-  if (!entry || entry.expiresAt <= now) return null;
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    entries.delete(entryKey);
+    return null;
+  }
   return entry.expiresAt - now;
 }
 
@@ -104,7 +109,10 @@ export function clearRateLimitCooldowns(channel?: string, model?: string): numbe
 export function listRateLimitCooldowns(now = Date.now()): RateLimitCooldownSnapshot[] {
   const result: RateLimitCooldownSnapshot[] = [];
   for (const [entryKey, entry] of entries) {
-    if (entry.expiresAt <= now) continue;
+    if (entry.expiresAt <= now) {
+      entries.delete(entryKey);
+      continue;
+    }
     result.push({
       ...parseKey(entryKey),
       consecutive429s: entry.consecutive429s,

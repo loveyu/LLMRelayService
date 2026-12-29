@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 
 const IPC_SOCKET_PATH: &str = "/tmp/lrs-ipc.sock";
 const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
+const IPC_QUEUE_CAPACITY: usize = 2048;
 
 /// 兼容旧发送方：未显式指定来源时按真实转发处理。
 fn default_source_request_type() -> String {
@@ -172,37 +173,53 @@ impl FrameCodec {
         Ok(Some((buf[4..4 + len].to_vec(), 4 + len)))
     }
 
-    fn encode(payload: &[u8]) -> Vec<u8> {
+    fn encode(payload: &[u8]) -> Result<Vec<u8>, String> {
+        if payload.len() > MAX_FRAME_LENGTH {
+            return Err(format!("outbound frame too large: {} bytes", payload.len()));
+        }
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
-        frame
+        Ok(frame)
     }
 }
 
 pub struct IpcSender {
-    tx: mpsc::UnboundedSender<RustToTsMessage>,
+    tx: mpsc::Sender<RustToTsMessage>,
 }
 
 impl IpcSender {
     pub fn send(&self, msg: RustToTsMessage) {
-        if let Err(e) = self.tx.send(msg) {
+        if let Err(e) = self.tx.try_send(msg) {
             warn!("Failed to queue IPC message: {e}");
         }
     }
 
     #[cfg(test)]
-    pub fn test_channel() -> (Self, mpsc::UnboundedReceiver<RustToTsMessage>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn test_channel() -> (Self, mpsc::Receiver<RustToTsMessage>) {
+        let (tx, rx) = mpsc::channel(256);
         (Self { tx }, rx)
+    }
+}
+
+pub struct IpcShutdownHandle {
+    socket_path: PathBuf,
+    accept_handle: tokio::task::JoinHandle<()>,
+}
+
+impl IpcShutdownHandle {
+    /// Graceful cleanup: briefly let queued IPC frames flush, stop accept loop, and remove socket.
+    pub async fn shutdown(self) {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        self.accept_handle.abort();
+        let _ = tokio::fs::remove_file(&self.socket_path).await;
     }
 }
 
 pub struct IpcBridge {
     pub sender: IpcSender,
-    pub config_rx: mpsc::UnboundedReceiver<SyncConfigPayload>,
-    #[expect(dead_code)]
-    pub reload_rx: mpsc::UnboundedReceiver<()>,
+    pub config_rx: mpsc::Receiver<SyncConfigPayload>,
+    pub shutdown_handle: IpcShutdownHandle,
 }
 
 impl IpcBridge {
@@ -211,28 +228,30 @@ impl IpcBridge {
             std::env::var("LRS_IPC_SOCKET").unwrap_or_else(|_| IPC_SOCKET_PATH.to_string());
         let path = PathBuf::from(&socket_path);
 
-        if path.exists() {
-            std::fs::remove_file(&path)?;
-        }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        // 直接删除可能残留的旧 socket（避免先 exists() 再 remove 的 TOCTOU）
+        let _ = tokio::fs::remove_file(&path).await;
 
         let listener = UnixListener::bind(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         info!("IPC listening on {socket_path}");
 
-        let (global_tx, mut global_rx) = mpsc::unbounded_channel::<RustToTsMessage>();
-        let (config_tx, config_rx) = mpsc::unbounded_channel::<SyncConfigPayload>();
-        let (reload_tx, reload_rx) = mpsc::unbounded_channel::<()>();
+        let (global_tx, mut global_rx) = mpsc::channel::<RustToTsMessage>(IPC_QUEUE_CAPACITY);
+        let (config_tx, config_rx) = mpsc::channel::<SyncConfigPayload>(64);
 
-        let active_writers: Arc<Mutex<Vec<mpsc::UnboundedSender<RustToTsMessage>>>> =
+        let active_writers: Arc<Mutex<Vec<mpsc::Sender<RustToTsMessage>>>> =
             Arc::new(Mutex::new(Vec::new()));
 
         // Accept TS connections — spawn reader/writer per connection.
         // Wrapped in catch_unwind to recover from panics in the accept loop.
-        tokio::spawn({
+        let accept_handle = tokio::spawn({
             let config_tx = config_tx.clone();
-            let reload_tx = reload_tx.clone();
             let active_writers = active_writers.clone();
             async move {
                 loop {
@@ -242,16 +261,17 @@ impl IpcBridge {
                                 Ok((stream, _)) => {
                                     info!("TS IPC connected");
                                     let (reader, writer) = stream.into_split();
-                                    let (write_tx, write_rx) = mpsc::unbounded_channel();
+                                    let (write_tx, write_rx) =
+                                        mpsc::channel::<RustToTsMessage>(IPC_QUEUE_CAPACITY);
 
-                                    active_writers.lock().await.push(write_tx);
+                                    active_writers.lock().await.push(write_tx.clone());
 
-                                    tokio::spawn(read_frames(
-                                        reader,
-                                        config_tx.clone(),
-                                        reload_tx.clone(),
-                                    ));
-                                    tokio::spawn(write_frames(writer, write_rx));
+                                    let config_tx_conn = config_tx.clone();
+                                    let writer_task = tokio::spawn(write_frames(writer, write_rx));
+                                    tokio::spawn(async move {
+                                        read_frames(reader, config_tx_conn, write_tx).await;
+                                        writer_task.abort();
+                                    });
                                 }
                                 Err(e) => {
                                     error!("IPC accept error: {e}");
@@ -285,21 +305,25 @@ impl IpcBridge {
                     continue;
                 }
                 for tx in writers.iter() {
-                    if tx.send(msg.clone()).is_err() {
-                        // Channel closed, will be cleaned up on next iteration
+                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg.clone()) {
+                        warn!("IPC writer queue full, dropping log frame");
                     }
                 }
             }
         });
 
-        Ok(IpcBridge { sender: IpcSender { tx: global_tx }, config_rx, reload_rx })
+        Ok(IpcBridge {
+            sender: IpcSender { tx: global_tx },
+            config_rx,
+            shutdown_handle: IpcShutdownHandle { socket_path: path, accept_handle },
+        })
     }
 }
 
 async fn read_frames(
     mut reader: impl AsyncRead + Unpin,
-    config_tx: mpsc::UnboundedSender<SyncConfigPayload>,
-    reload_tx: mpsc::UnboundedSender<()>,
+    config_tx: mpsc::Sender<SyncConfigPayload>,
+    write_tx: mpsc::Sender<RustToTsMessage>,
 ) {
     let mut buf = Vec::with_capacity(65536);
     let mut tmp = vec![0u8; 65536];
@@ -325,22 +349,26 @@ async fn read_frames(
                                             payload.aliases.len(),
                                             payload.api_keys.len(),
                                         );
-                                        let _ = config_tx.send(*payload);
+                                        let _ = config_tx.send(*payload).await;
                                     }
                                     TsToRustMessage::ReloadConfig => {
                                         info!("TS requested config reload");
-                                        let _ = reload_tx.send(());
+                                        let _ =
+                                            write_tx.try_send(RustToTsMessage::RequestConfigSync);
                                     }
-                                    TsToRustMessage::Ping { .. } => {}
+                                    TsToRustMessage::Ping { timestamp } => {
+                                        let _ =
+                                            write_tx.try_send(RustToTsMessage::Pong { timestamp });
+                                    }
                                 },
                                 Err(e) => warn!("Bad IPC frame: {e}"),
                             }
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            warn!("Frame decode error: {e}");
-                            buf.clear();
-                            break;
+                            // 帧头损坏或超限会破坏后续流边界，必须关闭连接让对端重连
+                            warn!("Frame decode error, closing IPC connection: {e}");
+                            return;
                         }
                     }
                 }
@@ -355,17 +383,19 @@ async fn read_frames(
 
 async fn write_frames(
     mut writer: impl AsyncWrite + Unpin,
-    mut rx: mpsc::UnboundedReceiver<RustToTsMessage>,
+    mut rx: mpsc::Receiver<RustToTsMessage>,
 ) {
     while let Some(msg) = rx.recv().await {
         match serde_json::to_vec(&msg) {
-            Ok(payload) => {
-                let frame = FrameCodec::encode(&payload);
-                if let Err(e) = writer.write_all(&frame).await {
-                    error!("IPC write error: {e}");
-                    return;
+            Ok(payload) => match FrameCodec::encode(&payload) {
+                Ok(frame) => {
+                    if let Err(e) = writer.write_all(&frame).await {
+                        error!("IPC write error: {e}");
+                        return;
+                    }
                 }
-            }
+                Err(e) => warn!("Skipping oversized IPC frame: {e}"),
+            },
             Err(e) => warn!("Serialize error: {e}"),
         }
     }

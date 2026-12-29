@@ -3,6 +3,7 @@
  * 统一域名，按路径前缀透传到不同 AI 后端
  */
 
+import { timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import { proxy } from 'hono/proxy';
 import { DEFAULT_OPENAI_RESPONSES_MODE, ensureProviderConfigsLoaded, getModels, resolveRoute, resolveRoutesByModel, resolveRoutesForAnyModelFallback, resolveRoutesForFallbackModels, type RouteResult } from './config';
@@ -112,6 +113,50 @@ function readGatewayCredentials(headers: Headers): GatewayCredentialCandidate[] 
   return candidates;
 }
 
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+const MAX_AUTHENTICATED_BODY_BYTES = 100 * 1024 * 1024;
+const MAX_UNAUTHENTICATED_BODY_BYTES = 1 * 1024 * 1024;
+
+async function readBoundedText(responseOrRequest: Request | Response, maxBytes: number): Promise<{ text: string; exceeded: boolean }> {
+  const body = responseOrRequest.body;
+  if (!body) return { text: '', exceeded: false };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let exceeded = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        exceeded = true;
+        const remaining = maxBytes - total;
+        if (remaining > 0) chunks.push(value.slice(0, remaining));
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: utf8Decoder.decode(merged), exceeded };
+}
+
 async function authenticateGateway(headers: Headers, upstreamType: UpstreamType): Promise<{ ok: true; apiKeyInfo: AuthenticatedApiKeyInfo | null } | { ok: false; response: Response }> {
   const adminGatewayKey = process.env.GATEWAY_API_KEY;
   const providedCredentials = readGatewayCredentials(headers);
@@ -127,7 +172,7 @@ async function authenticateGateway(headers: Headers, upstreamType: UpstreamType)
     };
   }
 
-  if (adminGatewayKey && providedCredentials.some(({ credential }) => credential === adminGatewayKey)) {
+  if (adminGatewayKey && providedCredentials.some(({ credential }) => constantTimeEquals(credential, adminGatewayKey))) {
     return { ok: true, apiKeyInfo: null };
   }
 
@@ -200,7 +245,16 @@ function summarizeHeadersForLog(headers: Headers): ForwardHeadersSummary {
 }
 
 function captureOriginalHeaders(headers: Headers): Record<string, string> {
-  const sensitiveKeys = new Set(['authorization', 'x-api-key', 'cookie']);
+  const sensitiveKeys = new Set([
+    'authorization',
+    'x-api-key',
+    'x-goog-api-key',
+    'api-key',
+    'x-auth-token',
+    'cookie',
+    'set-cookie',
+    'proxy-authorization',
+  ]);
   const result: Record<string, string> = {};
   headers.forEach((value, key) => {
     result[key] = sensitiveKeys.has(key.toLowerCase()) ? `[redacted, length=${value.length}]` : value;
@@ -375,8 +429,21 @@ async function handleProxyRequest(c: any): Promise<Response> {
 
   if (c.req.method === 'POST') {
     const readBodyStart = nowPerfMs();
+    const hasCredential = readGatewayCredentials(c.req.raw.headers).length > 0;
+    const maxBodyBytes = hasCredential ? MAX_AUTHENTICATED_BODY_BYTES : MAX_UNAUTHENTICATED_BODY_BYTES;
+    const contentLength = Number(c.req.raw.headers.get('content-length') ?? '0');
+    if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
+      const tooLargeResponse = c.json({ error: '请求体超出大小限制' }, 413);
+      emitRequestPerf(tooLargeResponse.status);
+      return tooLargeResponse;
+    }
     try {
-      const requestBodyText = await c.req.raw.clone().text();
+      const { text: requestBodyText, exceeded } = await readBoundedText(c.req.raw.clone(), maxBodyBytes);
+      if (exceeded && hasCredential) {
+        const tooLargeResponse = c.json({ error: '请求体超出大小限制' }, 413);
+        emitRequestPerf(tooLargeResponse.status);
+        return tooLargeResponse;
+      }
       rawPayloadForLog = requestBodyText;
       originalPayloadForStore = requestBodyText;
       const payloadForLog = truncatePayloadForLog(requestBodyText);
@@ -1062,7 +1129,10 @@ async function handleProxyRequest(c: any): Promise<Response> {
           failoverReason: reason,
           retryAttempt: retryIndexForRoute,
         });
-        const responsePayloadForRecord = await upstreamResponse.clone().text().catch(() => '');
+        const { text: responsePayloadForRecord } = await readBoundedText(
+          upstreamResponse.clone(),
+          PAYLOAD_LOG_LIMIT_BYTES,
+        ).catch(() => ({ text: '', exceeded: false }));
         const truncatedResponse = truncatePayloadForLog(responsePayloadForRecord);
         trackPendingConsoleRequestWrite(requestId, () => saveConsoleInitialRateLimitSnapshot({
           request_id: requestId,
@@ -1071,11 +1141,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
           request_model: attempt.requestModel,
           forwarded_payload: attempt.forwardedPayloadForStore,
           forward_headers: attempt.headersSummary as unknown as Record<string, string>,
-          response_headers: (() => {
-            const headers: Record<string, string> = {};
-            upstreamResponse.headers.forEach((value, key) => { headers[key] = value; });
-            return headers;
-          })(),
+          response_headers: captureOriginalHeaders(upstreamResponse.headers),
           response_payload: truncatedResponse.payload,
           response_payload_truncated: truncatedResponse.truncated,
         }));

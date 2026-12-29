@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { AlertTriangle, CheckCircle2, Cpu, RefreshCw, RotateCw, XCircle } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -43,20 +43,26 @@ export function RustProxyPage({
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(true)
   const [restarting, setRestarting] = useState(false)
+  const loadIdRef = useRef(0)
 
   const load = useCallback(async () => {
+    const loadId = ++loadIdRef.current
     try {
       const data = await fetchRustProxyStatus()
+      if (loadId !== loadIdRef.current) return
       setStatus(data)
       setError("")
     } catch (err) {
+      if (loadId !== loadIdRef.current) return
       if (err instanceof Error && err.message === "unauthorized") {
         onUnauthorized()
         return
       }
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (loadId === loadIdRef.current) {
+        setLoading(false)
+      }
     }
   }, [onUnauthorized])
 
@@ -65,11 +71,23 @@ export function RustProxyPage({
   }, [load])
 
   useEffect(() => {
-    const id = setInterval(() => void load(), 5000)
-    return () => clearInterval(id)
+    const id = window.setInterval(() => {
+      if (!document.hidden) void load()
+    }, 5000)
+    const onVisibility = () => {
+      if (!document.hidden) void load()
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener("visibilitychange", onVisibility)
+    }
   }, [load])
 
   const handleRestart = useCallback(async () => {
+    if (!window.confirm("确认重启 Rust 代理引擎？进行中的代理连接可能会短暂中断。")) {
+      return
+    }
     setRestarting(true)
     try {
       await restartRustProxy()

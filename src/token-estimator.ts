@@ -11,12 +11,22 @@ type JsonRecord = Record<string, any>;
 
 let cachedEncoder: EncodingType | null = null;
 
+const encoderCache = new Map<string, EncodingType>();
+
 function getEncoder(modelName: string): EncodingType {
+  const key = modelName || 'cl100k_base';
+  const cached = encoderCache.get(key);
+  if (cached) return cached;
+
   try {
-    return encoding_for_model(modelName as any);
+    const encoder = encoding_for_model(key as any);
+    // 限制缓存上限，防止攻击者传入海量随机模型名撑爆缓存
+    if (encoderCache.size < 64) {
+      encoderCache.set(key, encoder);
+    }
+    return encoder;
   } catch {
-    // Fallback to cl100k_base (GPT-3.5+/GPT-4 encoding)
-    return get_encoding('cl100k_base');
+    return getDefaultEncoder();
   }
 }
 

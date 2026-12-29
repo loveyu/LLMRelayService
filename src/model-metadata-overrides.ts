@@ -5,6 +5,12 @@ import type { ModelPricing } from './catalog-db';
 
 const db = createDbClient();
 const storeReady = Promise.resolve();
+const OVERRIDES_CACHE_TTL_MS = 30_000;
+let overridesCache: { value: Map<string, ModelMetadataOverride>; expiresAt: number } | null = null;
+
+function invalidateOverridesCache(): void {
+  overridesCache = null;
+}
 
 export interface ModelMetadataOverride {
   channelName: string;
@@ -105,11 +111,17 @@ export function getModelOverrideKey(channelName: string, modelId: string): strin
 
 export async function listModelMetadataOverrides(): Promise<Map<string, ModelMetadataOverride>> {
   await storeReady;
+  const now = Date.now();
+  if (overridesCache && overridesCache.expiresAt > now) {
+    return overridesCache.value;
+  }
   const rows = await db.select().from(modelMetadataOverrides);
-  return new Map(rows.map((row) => {
+  const map = new Map(rows.map((row) => {
     const override = rowToOverride(row);
     return [getModelOverrideKey(override.channelName, override.modelId), override];
   }));
+  overridesCache = { value: map, expiresAt: now + OVERRIDES_CACHE_TTL_MS };
+  return map;
 }
 
 export async function getModelMetadataOverride(
@@ -163,6 +175,7 @@ export async function upsertModelMetadataOverride(
     })
     .returning();
 
+  invalidateOverridesCache();
   return row ? rowToOverride(row) : null;
 }
 
@@ -176,5 +189,6 @@ export async function deleteModelMetadataOverride(channelName: string, modelId: 
       eq(modelMetadataOverrides.modelId, normalizedModelId),
     ))
     .returning({ id: modelMetadataOverrides.id });
+  invalidateOverridesCache();
   return rows.length > 0;
 }

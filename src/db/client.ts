@@ -7,6 +7,7 @@ import * as schema from './schema';
 import { getDatabaseUrl, getDbDriver, getSqliteFilePath } from './config';
 
 let sharedSqlClient: Sql | null = null;
+const sharedSqliteDbs = new Map<string, import('bun:sqlite').Database>();
 
 export function getSqlClient(databaseUrl = getDatabaseUrl()): Sql {
   const defaultDatabaseUrl = getDatabaseUrl();
@@ -21,25 +22,37 @@ export function getSqlClient(databaseUrl = getDatabaseUrl()): Sql {
   return sharedSqlClient;
 }
 
-// A single bun:sqlite connection is shared process-wide. SQLite is embedded, so
-// unlike PostgreSQL there is no connection pool; concurrent access is serialized
-// by the driver (WAL mode + busy_timeout let readers and the single writer
-// coexist without spurious SQLITE_BUSY errors).
-let sharedSqliteDb: import('bun:sqlite').Database | null = null;
-
-function getSqliteDatabase(filePath: string): import('bun:sqlite').Database {
-  if (!sharedSqliteDb) {
+// One bun:sqlite connection per filePath (including ':memory:'). SQLite is embedded,
+// so concurrent access is serialized by the driver (WAL mode + busy_timeout).
+export function getSqliteDatabase(filePath: string): import('bun:sqlite').Database {
+  let db = sharedSqliteDbs.get(filePath);
+  if (!db) {
     const { Database } = require('bun:sqlite') as typeof import('bun:sqlite');
     if (filePath !== ':memory:') {
       // Ensure the parent directory exists (e.g. a mounted /data volume).
       mkdirSync(dirname(filePath), { recursive: true });
     }
-    sharedSqliteDb = new Database(filePath, { create: true });
-    sharedSqliteDb.exec('PRAGMA journal_mode = WAL;');
-    sharedSqliteDb.exec('PRAGMA busy_timeout = 5000;');
-    sharedSqliteDb.exec('PRAGMA foreign_keys = ON;');
+    db = new Database(filePath, { create: true });
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA foreign_keys = ON;');
+    sharedSqliteDbs.set(filePath, db);
   }
-  return sharedSqliteDb;
+  return db;
+}
+
+export async function closeDbConnections(): Promise<void> {
+  if (sharedSqlClient) {
+    const client = sharedSqlClient;
+    sharedSqlClient = null;
+    await client.end({ timeout: 5 }).catch(() => {});
+  }
+  for (const [filePath, db] of sharedSqliteDbs) {
+    try {
+      db.close();
+    } catch {}
+    sharedSqliteDbs.delete(filePath);
+  }
 }
 
 // The stores are typed against the PostgreSQL client surface. The subset of the

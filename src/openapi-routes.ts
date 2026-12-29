@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Context, Next } from 'hono';
 import {
@@ -69,7 +70,11 @@ function extractBearerToken(c: Context): string | null {
 function isBearerAuthenticated(c: Context): boolean {
   if (!isGatewayKeyConfigured()) return false;
   const token = extractBearerToken(c);
-  return token === getGatewayKey();
+  if (!token) return false;
+  const expected = getGatewayKey();
+  const a = Buffer.from(token);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function bearerAuthMiddleware() {
@@ -174,7 +179,7 @@ export function registerOpenApiRoutes(app: Hono<any>): void {
     const providers = getProviders();
     const [healthStatuses, recentHttpStatuses] = await Promise.all([
       getProviderHealthStatuses(),
-      getProviderRecentHttpStatuses(),
+      getProviderRecentHttpStatuses(3, Date.now() - 30 * 24 * 60 * 60 * 1000),
     ]);
     return c.json({
       data: providers.map((provider) => ({
@@ -197,7 +202,7 @@ export function registerOpenApiRoutes(app: Hono<any>): void {
     if (!provider) {
       return c.json({ error: 'Provider not found' }, 404);
     }
-    const recentHttpStatuses = await getProviderRecentHttpStatuses();
+    const recentHttpStatuses = await getProviderRecentHttpStatuses(3, Date.now() - 30 * 24 * 60 * 60 * 1000);
     return c.json({
       data: {
         ...provider,

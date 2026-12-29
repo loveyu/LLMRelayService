@@ -1,4 +1,3 @@
-import { useState } from "react"
 import {
   ArrowDown,
   ArrowUp,
@@ -302,7 +301,6 @@ export function RequestLogTable({
   void onApplyModelFilter
   void onApplySourceTypeFilter
   const { t } = useTranslation()
-  const [hoveredId, setHoveredId] = useState<string | null>(null)
 
   const toggleSort = (nextKey: RequestSortKey) => {
     if (nextKey === sortBy) {
@@ -391,10 +389,10 @@ export function RequestLogTable({
                   ))}
                 </div>
               ) : (
-                requests.map((item) => {
+                <TooltipProvider>
+                  {requests.map((item) => {
                   const timing = item.response_timing ?? {}
                   const isSelected = item.request_id === selectedId
-                  const isHovered = hoveredId === item.request_id
                   const cacheHitRate = calculateRequestCacheHitRate(item)
                   const inputTokens = item.response_usage?.uncached_input_tokens ?? item.response_usage?.input_tokens ?? 0
                   const outputTokens = item.response_usage?.output_tokens ?? item.response_usage?.total_output_tokens ?? 0
@@ -407,13 +405,11 @@ export function RequestLogTable({
                     <div
                       key={item.request_id}
                       onClick={() => onSelect(item.request_id)}
-                      onMouseEnter={() => setHoveredId(item.request_id)}
-                      onMouseLeave={() => setHoveredId(null)}
-                      className="grid cursor-pointer grid-cols-[52px_minmax(0,1fr)_48px_64px] items-center gap-1.5 border-b border-border/50 border-l-[3px] px-3 py-2.5 text-xs transition-colors sm:grid-cols-[140px_156px_minmax(0,1fr)_84px_72px_78px_50px_64px] sm:gap-2 sm:px-6 sm:py-3"
-                      style={{
-                        borderLeftColor: isSelected ? "var(--primary)" : isHovered ? "var(--accent-foreground)" : "transparent",
-                        background: isSelected ? "var(--accent)" : isHovered ? "var(--accent/50)" : "transparent",
-                      }}
+                      className={`grid cursor-pointer grid-cols-[52px_minmax(0,1fr)_48px_64px] items-center gap-1.5 border-b border-border/50 border-l-[3px] px-3 py-2.5 text-xs transition-colors sm:grid-cols-[140px_156px_minmax(0,1fr)_84px_72px_78px_50px_64px] sm:gap-2 sm:px-6 sm:py-3 ${
+                        isSelected
+                          ? "border-l-primary bg-accent"
+                          : "border-l-transparent hover:border-l-accent-foreground hover:bg-accent/50"
+                      }`}
                     >
                       {/* 时间 */}
                       <span className="whitespace-nowrap font-mono text-[11px] text-muted-foreground">
@@ -422,16 +418,14 @@ export function RequestLogTable({
 
                       {/* Key */}
                       {source ? (
-                        <TooltipProvider>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="hidden truncate text-[11.5px] text-muted-foreground sm:block">
-                                {source}
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent className="max-w-md break-all">{source}</TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="hidden truncate text-[11.5px] text-muted-foreground sm:block">
+                              {source}
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent className="max-w-md break-all">{source}</TooltipContent>
+                        </Tooltip>
                       ) : (
                         <span className="hidden text-[11.5px] text-muted-foreground sm:block">—</span>
                       )}
@@ -486,7 +480,8 @@ export function RequestLogTable({
                       </span>
                     </div>
                   )
-                })
+                })}
+                </TooltipProvider>
               )}
             </div>
           ) : (

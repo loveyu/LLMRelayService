@@ -50,6 +50,13 @@
       "when": 1789634381426,
       "tag": "0006_material_alice",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798542165239,
+      "tag": "0007_console_request_indexes",
+      "breakpoints": true
     }
   ]
 }

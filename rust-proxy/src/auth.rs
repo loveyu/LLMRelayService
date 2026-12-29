@@ -11,6 +11,20 @@ pub struct AuthResult {
     pub allowed_models: Vec<String>,
 }
 
+/// Constant-time string comparison to avoid timing side channels on secret keys.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn authenticate(
     headers: &axum::http::HeaderMap,
     _route: &crate::routing::RouteResult,
@@ -25,7 +39,7 @@ pub fn authenticate(
 
     if !gateway_admin_key.is_empty() {
         for cred in &credentials {
-            if cred == gateway_admin_key {
+            if constant_time_eq(cred, gateway_admin_key) {
                 return Ok(AuthResult {
                     api_key_id: None,
                     api_key_name: Some("gateway_admin".to_string()),

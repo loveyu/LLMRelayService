@@ -4,15 +4,23 @@
  * Run independently alongside the main TS server.
  */
 import { createConnection } from 'node:net';
-import { createDbClient } from './db/client';
 
 const IPC_SOCKET = process.env.LRS_IPC_SOCKET || '/tmp/lrs-ipc.sock';
 const RECONNECT_MS = 1000;
-
-const db = createDbClient();
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
 let socket: ReturnType<typeof createConnection> | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let buf = Buffer.alloc(0);
+let messageQueue: Promise<void> = Promise.resolve();
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, RECONNECT_MS);
+}
 
 function connect() {
   if (socket) return;
@@ -28,17 +36,23 @@ function connect() {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 4) {
       const len = buf.readUInt32BE(0);
-      if (len > 16 * 1024 * 1024 || buf.length < 4 + len) break;
+      if (len > MAX_FRAME_BYTES) {
+        console.warn('[log-writer] Frame too large, resetting connection:', len);
+        buf = Buffer.alloc(0);
+        socket?.destroy();
+        return;
+      }
+      if (buf.length < 4 + len) break;
       const payload = buf.subarray(4, 4 + len);
       buf = buf.subarray(4 + len);
-      handleMessage(payload);
+      messageQueue = messageQueue.then(() => handleMessage(payload)).catch(() => {});
     }
   });
 
   socket.on('close', () => {
     console.log('[log-writer] Disconnected, reconnecting...');
     socket = null;
-    setTimeout(connect, RECONNECT_MS);
+    scheduleReconnect();
   });
 
   socket.on('error', (err: any) => {
@@ -48,7 +62,7 @@ function connect() {
       console.error('[log-writer] Error:', err.message);
     }
     if (socket) { socket.destroy(); socket = null; }
-    setTimeout(connect, RECONNECT_MS);
+    scheduleReconnect();
   });
 }
 

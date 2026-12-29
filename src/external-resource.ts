@@ -33,8 +33,45 @@ function escapeCurlConfig(value: string): string {
   return value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
 }
 
+function sanitizeProxyStderr(stderr: string, proxyUrl: string): string {
+  const safeProxy = redactProxyUrl(proxyUrl);
+  return stderr.replaceAll(proxyUrl, safeProxy).trim();
+}
+
+async function readBoundedStreamBytes(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  if (!stream) return new Uint8Array();
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`External resource exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 async function requestJsonThroughProxy(url: string, proxyUrl: string, timeoutMs: number): Promise<unknown> {
-  const process = Bun.spawn([
+  const child = Bun.spawn([
     'curl',
     '--silent',
     '--show-error',
@@ -52,19 +89,20 @@ async function requestJsonThroughProxy(url: string, proxyUrl: string, timeoutMs:
     stderr: 'pipe',
   });
 
-  process.stdin.write(`proxy = "${escapeCurlConfig(proxyUrl)}"\n`);
-  process.stdin.end();
+  try {
+    child.stdin.write(`proxy = "${escapeCurlConfig(proxyUrl)}"\n`);
+    child.stdin.end();
+  } catch {
+    // 子进程可能提前退出触发 EPIPE，交由下方 exited/stderr 统一报错
+  }
 
   const [exitCode, body, stderr] = await Promise.all([
-    process.exited,
-    new Response(process.stdout).arrayBuffer(),
-    new Response(process.stderr).text(),
+    child.exited,
+    readBoundedStreamBytes(child.stdout, MAX_RESPONSE_BYTES),
+    new Response(child.stderr).text(),
   ]);
   if (exitCode !== 0) {
-    throw new Error(stderr.trim() || `curl exited with code ${exitCode}`);
-  }
-  if (body.byteLength > MAX_RESPONSE_BYTES) {
-    throw new Error(`External resource exceeded ${MAX_RESPONSE_BYTES} bytes`);
+    throw new Error(sanitizeProxyStderr(stderr, proxyUrl) || `curl exited with code ${exitCode}`);
   }
   return JSON.parse(Buffer.from(body).toString('utf8')) as unknown;
 }
@@ -75,5 +113,6 @@ export async function fetchExternalJson(url: string, timeoutMs: number): Promise
 
   const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error(`External resource responded with ${response.status}`);
-  return response.json() as Promise<unknown>;
+  const body = await readBoundedStreamBytes(response.body, MAX_RESPONSE_BYTES);
+  return JSON.parse(Buffer.from(body).toString('utf8')) as unknown;
 }

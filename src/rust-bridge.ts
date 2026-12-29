@@ -181,9 +181,8 @@ class FrameDecoder {
     while (this.buf.length >= 4) {
       const len = this.buf.readUInt32BE(0);
       if (len > MAX_FRAME_LENGTH) {
-        console.warn('[rust-bridge] Frame too large, clearing buffer:', len);
         this.buf = Buffer.alloc(0);
-        return frames;
+        throw new Error(`Frame too large: ${len} bytes`);
       }
       if (this.buf.length < 4 + len) break;
       frames.push(this.buf.subarray(4, 4 + len));
@@ -197,18 +196,43 @@ class FrameDecoder {
 
 let socket: ReturnType<typeof createConnection> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let lastPongAt = 0;
+let schedulingReconnect = false;
 let decoder = new FrameDecoder();
 /** Resolves when the connection is established and config has been synced */
 let connected = false;
 let onMessage: ((msg: RustToTsMessage) => void) | null = null;
 let lastConnectedAt: number = 0;
-// 最近一次「从已连接 → 断开」(下降沿) 的时间。scheduleReconnect 用 Date.now()-lastDisconnectedAt
-// 判断「真正持续断开的时长」。原来用 Date.now()-lastConnectedAt（距上次连上的时长），会导致
-// bridge 稳定连着跑 30s+ 后，一旦短暂断开（如 UI 点重启代理 kill 了 rust-proxy）就被误判为
-// 「断开超阈值」从而触发 auto-restart，与重启端点的 restartRustProxy 并发 → 多进程抢端口循环。
 let lastDisconnectedAt: number = 0;
 let restartingRust = false;
 const DISCONNECT_RESTART_THRESHOLD_MS = 30_000;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const HEARTBEAT_TIMEOUT_MS = 75_000;
+
+function stopHeartbeat(): void {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function startHeartbeat(): void {
+  stopHeartbeat();
+  lastPongAt = Date.now();
+  heartbeatTimer = setInterval(() => {
+    if (!socket || !connected) return;
+    if (Date.now() - lastPongAt > HEARTBEAT_TIMEOUT_MS) {
+      console.warn('[rust-bridge] IPC heartbeat timed out, reconnecting...');
+      socket.destroy();
+      return;
+    }
+    sendMessage({ type: 'ping', timestamp: Date.now() });
+  }, HEARTBEAT_INTERVAL_MS);
+  if (typeof heartbeatTimer === 'object' && 'unref' in heartbeatTimer) {
+    heartbeatTimer.unref();
+  }
+}
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
@@ -222,6 +246,7 @@ export function startRustBridge(): void {
 }
 
 export function stopRustBridge(): void {
+  stopHeartbeat();
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -231,6 +256,7 @@ export function stopRustBridge(): void {
     socket = null;
   }
   connected = false;
+  schedulingReconnect = false;
 }
 
 export function isBridgeConnected(): boolean {
@@ -253,8 +279,12 @@ export function sendMessage(msg: TsToRustMessage): void {
     console.warn('[rust-bridge] Not connected, dropping message:', msg.type);
     return;
   }
-  const json = JSON.stringify(msg);
-  const frame = encodeFrame(new TextEncoder().encode(json));
+  const encoded = new TextEncoder().encode(JSON.stringify(msg));
+  if (encoded.byteLength > MAX_FRAME_LENGTH) {
+    console.warn('[rust-bridge] Outbound frame exceeds limit, dropping:', msg.type, encoded.byteLength);
+    return;
+  }
+  const frame = encodeFrame(encoded);
   socket.write(frame);
 }
 
@@ -272,6 +302,7 @@ function connect(): void {
     lastConnectedAt = Date.now();
     restartingRust = false;
     decoder = new FrameDecoder();
+    startHeartbeat();
     // Send initial config sync
     syncConfigToRust().catch((err) =>
       console.error('[rust-bridge] Initial config sync failed:', err),
@@ -279,10 +310,25 @@ function connect(): void {
   });
 
   socket.on('data', (chunk: Buffer) => {
-    const frames = decoder.push(chunk);
+    let frames: Buffer[];
+    try {
+      frames = decoder.push(chunk);
+    } catch (err) {
+      console.warn('[rust-bridge] Framing error, reconnecting IPC socket:', err);
+      socket?.destroy();
+      return;
+    }
     for (const frame of frames) {
       try {
         const msg = JSON.parse(frame.toString()) as RustToTsMessage;
+        if (msg.type === 'pong') {
+          lastPongAt = Date.now();
+          continue;
+        }
+        if (msg.type === 'request_config_sync') {
+          syncConfigToRust().catch(() => {});
+          continue;
+        }
         if (onMessage) onMessage(msg);
       } catch (err) {
         console.warn('[rust-bridge] Failed to parse message:', err);
@@ -292,6 +338,7 @@ function connect(): void {
 
   socket.on('close', () => {
     console.log('[rust-bridge] Connection closed');
+    stopHeartbeat();
     if (connected) lastDisconnectedAt = Date.now();
     connected = false;
     socket = null;
@@ -304,6 +351,7 @@ function connect(): void {
     } else {
       console.error('[rust-bridge] Socket error:', err.message);
     }
+    stopHeartbeat();
     if (connected) lastDisconnectedAt = Date.now();
     connected = false;
     if (socket) {
@@ -315,43 +363,45 @@ function connect(): void {
 }
 
 async function scheduleReconnect(): Promise<void> {
-  if (reconnectTimer) return;
+  if (reconnectTimer || schedulingReconnect) return;
+  schedulingReconnect = true;
+  try {
+    // 真正的断开时长：只有持续断开超过阈值（rust-proxy 可能挂了）才 auto-restart。
+    const disconnectedDuration = lastDisconnectedAt ? Date.now() - lastDisconnectedAt : 0;
 
-  // 真正的断开时长：只有持续断开超过阈值（rust-proxy 可能挂了）才 auto-restart。
-  // 短暂断开（如 UI 重启代理）disconnectedDuration 接近 0，不会误触发。
-  const disconnectedDuration = lastDisconnectedAt ? Date.now() - lastDisconnectedAt : 0;
-
-  // Auto-restart Rust if disconnected for too long
-  if (disconnectedDuration > DISCONNECT_RESTART_THRESHOLD_MS && !restartingRust) {
-    restartingRust = true;
-    console.log(
-      `[rust-bridge] Disconnected for ${Math.round(disconnectedDuration / 1000)}s, restarting Rust proxy...`,
-    );
-    try {
-      const { restartRustProxy } = await import('./rust-process');
-      const result = await restartRustProxy();
-      if (!result.ok) {
-        console.error('[rust-bridge] Rust restart failed:', result.error);
+    // Auto-restart Rust if disconnected for too long
+    if (disconnectedDuration > DISCONNECT_RESTART_THRESHOLD_MS && !restartingRust) {
+      restartingRust = true;
+      console.log(
+        `[rust-bridge] Disconnected for ${Math.round(disconnectedDuration / 1000)}s, restarting Rust proxy...`,
+      );
+      try {
+        const { restartRustProxy } = await import('./rust-process');
+        const result = await restartRustProxy();
+        if (!result.ok) {
+          console.error('[rust-bridge] Rust restart failed:', result.error);
+          restartingRust = false;
+        } else {
+          console.log('[rust-bridge] Rust proxy restarted, will reconnect');
+        }
+      } catch (err) {
+        console.error('[rust-bridge] Failed to restart Rust:', err);
         restartingRust = false;
-      } else {
-        console.log('[rust-bridge] Rust proxy restarted, will reconnect');
       }
-    } catch (err) {
-      console.error('[rust-bridge] Failed to restart Rust:', err);
-      restartingRust = false;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, RECONNECT_DELAY_MS * 3);
+      return;
     }
-    // Give Rust time to start up and bind the socket
+
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connect();
-    }, RECONNECT_DELAY_MS * 3);
-    return;
+    }, RECONNECT_DELAY_MS);
+  } finally {
+    schedulingReconnect = false;
   }
-
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, RECONNECT_DELAY_MS);
 }
 
 async function buildSyncConfigPayload(): Promise<SyncConfigPayload> {
@@ -419,7 +469,7 @@ async function buildSyncConfigPayload(): Promise<SyncConfigPayload> {
     })(),
     costQuota: row.costQuotaMicrousd ?? null,
     costUsed: row.costUsedMicrousd ?? 0,
-    quotaExhausted: !!(row.costQuotaMicrousd && row.costUsedMicrousd >= row.costQuotaMicrousd),
+    quotaExhausted: row.costQuotaMicrousd != null && (row.costUsedMicrousd ?? 0) >= row.costQuotaMicrousd,
   }));
 
   return {

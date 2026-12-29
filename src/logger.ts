@@ -1,5 +1,8 @@
-import { createWriteStream, mkdirSync, type WriteStream } from 'node:fs';
+import { createWriteStream, mkdirSync, readdirSync, unlinkSync, type WriteStream } from 'node:fs';
 import { format } from 'node:util';
+
+const DEFAULT_LOG_RETENTION_DAYS = 30;
+const SERVER_LOG_PREFIX = 'server.log.';
 
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -21,6 +24,7 @@ const originalConsole = {
 let fileLevel: LogLevel = 'info';
 let stdoutLevel: LogLevel = 'warn';
 let logDir = '/app/logs';
+let retentionDays = DEFAULT_LOG_RETENTION_DAYS;
 let currentDate = '';
 let stream: WriteStream | null = null;
 let initialized = false;
@@ -70,16 +74,34 @@ function timestamp(date: Date): string {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}.${milliseconds}${offset}`;
 }
 
+function cleanupOldServerLogs(referenceDate: Date): void {
+  if (retentionDays <= 0) return;
+  const cutoffDate = new Date(referenceDate.getTime() - retentionDays * 24 * 60 * 60 * 1000);
+  const cutoffStamp = dateStamp(cutoffDate);
+  try {
+    for (const fileName of readdirSync(logDir)) {
+      if (!fileName.startsWith(SERVER_LOG_PREFIX)) continue;
+      const stamp = fileName.slice(SERVER_LOG_PREFIX.length);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(stamp) && stamp < cutoffStamp) {
+        try {
+          unlinkSync(`${logDir}/${fileName}`);
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
 function getStream(date: Date): WriteStream {
   const nextDate = dateStamp(date);
   if (stream && currentDate === nextDate) return stream;
 
   stream?.end();
   currentDate = nextDate;
-  stream = createWriteStream(`${logDir}/server.log.${nextDate}`, { flags: 'a' });
+  stream = createWriteStream(`${logDir}/${SERVER_LOG_PREFIX}${nextDate}`, { flags: 'a' });
   stream.on('error', (error) => {
     originalConsole.error('[logger] Failed to write server log:', error);
   });
+  cleanupOldServerLogs(date);
   return stream;
 }
 
@@ -103,10 +125,13 @@ function log(level: LogLevel, args: unknown[]): void {
 export function initLoggerFromEnv(): void {
   if (initialized) return;
   logDir = process.env.LOG_DIR || '/app/logs';
+  const parsedRetention = Number.parseInt(process.env.LOG_RETENTION_DAYS ?? '', 10);
+  retentionDays = Number.isFinite(parsedRetention) ? parsedRetention : DEFAULT_LOG_RETENTION_DAYS;
   fileLevel = parseLevel(process.env.LOG_LEVEL, 'info');
   stdoutLevel = parseLevel(process.env.LOG_STDOUT_LEVEL, 'warn');
   dateTimeFormatter = createDateTimeFormatter(process.env.TZ || 'UTC');
   mkdirSync(logDir, { recursive: true });
+  cleanupOldServerLogs(new Date());
   initialized = true;
 }
 

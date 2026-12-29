@@ -10,8 +10,9 @@ import { spawn, type Subprocess } from 'bun';
 import { isBridgeConnected } from './rust-bridge';
 
 const RUST_HOST = process.env.RUST_PROXY_HOST || '127.0.0.1';
+const RUST_HEALTH_HOST = RUST_HOST === '0.0.0.0' || RUST_HOST === '::' ? '127.0.0.1' : RUST_HOST;
 const RUST_PORT = parseInt(process.env.RUST_PROXY_PORT || '3301', 10);
-const RUST_HEALTH_URL = `http://${RUST_HOST}:${RUST_PORT}/health`;
+const RUST_HEALTH_URL = `http://${RUST_HEALTH_HOST}:${RUST_PORT}/health`;
 const MAX_RESTARTS = 5;
 const RESTART_DELAY_MS = 3000;
 const HEALTH_CHECK_INTERVAL_MS = 15000;
@@ -118,10 +119,17 @@ async function doRestart(): Promise<{ ok: boolean; error?: string }> {
 /** Graceful shutdown — called on TS SIGTERM. */
 export async function stopRustProxy(): Promise<void> {
     _cleaningUp = true;
-    if (_proc && _proc.exitCode === null) {
-        _proc.kill('SIGTERM');
-        // Brief wait
-        await new Promise(r => setTimeout(r, 500));
+    const proc = _proc;
+    if (proc && proc.exitCode === null) {
+        proc.kill('SIGTERM');
+        // 最多等待 5s 让 Rust 代理优雅排空在途请求并清理 IPC socket
+        for (let i = 0; i < 50; i++) {
+            if (proc.exitCode !== null) break;
+            await new Promise((r) => setTimeout(r, 100));
+        }
+        if (proc.exitCode === null) {
+            proc.kill('SIGKILL');
+        }
     }
 }
 
@@ -222,7 +230,7 @@ async function pipeStream(
 }
 
 function startHealthCheckLoop(): void {
-    setInterval(async () => {
+    const timer = setInterval(async () => {
         try {
             const resp = await fetch(RUST_HEALTH_URL, { signal: AbortSignal.timeout(3000) });
             _lastHealth = { ok: resp.ok, at: Date.now() };
@@ -230,4 +238,7 @@ function startHealthCheckLoop(): void {
             _lastHealth = { ok: false, at: Date.now(), error: err?.message ?? String(err) };
         }
     }, HEALTH_CHECK_INTERVAL_MS);
+    if (typeof timer === 'object' && 'unref' in timer) {
+        timer.unref();
+    }
 }

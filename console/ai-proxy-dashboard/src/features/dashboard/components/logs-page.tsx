@@ -157,11 +157,20 @@ export function LogsPage({
     if (!liveMode) return
     void refreshDashboard({ limit: 100, offset: 0, filters: filtersRef.current })
     const id = window.setInterval(() => {
-      if (liveModeRef.current) {
+      if (liveModeRef.current && !document.hidden) {
         void refreshDashboard({ silent: true, limit: 100, offset: 0, filters: filtersRef.current })
       }
     }, 3000)
-    return () => window.clearInterval(id)
+    const onVisibility = () => {
+      if (liveModeRef.current && !document.hidden) {
+        void refreshDashboard({ silent: true, limit: 100, offset: 0, filters: filtersRef.current })
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener("visibilitychange", onVisibility)
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveMode])
 
@@ -280,7 +289,7 @@ export function LogsPage({
               setRouteFilter("")
               setModelFilter("")
               setSourceTypeFilter("")
-              setStatusFilter("")
+              setStatusFilter("final")
               setCacheFilter("")
             }}
           >

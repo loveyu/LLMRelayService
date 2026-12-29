@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::{Tz, UTC};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -8,19 +8,24 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+const DEFAULT_LOG_RETENTION_DAYS: i64 = 30;
+const LOG_FILE_PREFIX: &str = "rust-proxy.log.";
+
 struct DailyFileAppender {
     directory: PathBuf,
     timezone: Tz,
     date: String,
+    retention_days: i64,
     file: File,
 }
 
 impl DailyFileAppender {
-    fn new(directory: impl AsRef<Path>, timezone: Tz) -> io::Result<Self> {
+    fn new(directory: impl AsRef<Path>, timezone: Tz, retention_days: i64) -> io::Result<Self> {
         let directory = directory.as_ref().to_path_buf();
         let date = local_date(timezone);
         let file = open_log_file(&directory, &date)?;
-        Ok(Self { directory, timezone, date, file })
+        cleanup_old_logs(&directory, timezone, retention_days);
+        Ok(Self { directory, timezone, date, retention_days, file })
     }
 
     fn rotate_if_needed(&mut self) -> io::Result<()> {
@@ -28,6 +33,7 @@ impl DailyFileAppender {
         if date != self.date {
             self.file = open_log_file(&self.directory, &date)?;
             self.date = date;
+            cleanup_old_logs(&self.directory, self.timezone, self.retention_days);
         }
         Ok(())
     }
@@ -57,7 +63,11 @@ pub fn init() -> Result<WorkerGuard, Box<dyn std::error::Error + Send + Sync>> {
     let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "/app/logs".to_string());
     std::fs::create_dir_all(&log_dir)?;
     let (timezone, invalid_timezone) = timezone_from_env();
-    let file_appender = DailyFileAppender::new(&log_dir, timezone)?;
+    let retention_days = std::env::var("LOG_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_LOG_RETENTION_DAYS);
+    let file_appender = DailyFileAppender::new(&log_dir, timezone, retention_days)?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "rust_proxy=info".into());
@@ -100,7 +110,31 @@ fn open_log_file(directory: &Path, date: &str) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .append(true)
-        .open(directory.join(format!("rust-proxy.log.{date}")))
+        .open(directory.join(format!("{LOG_FILE_PREFIX}{date}")))
+}
+
+fn cleanup_old_logs(directory: &Path, timezone: Tz, retention_days: i64) {
+    if retention_days <= 0 {
+        return;
+    }
+    let cutoff = (local_now(timezone) - Duration::days(retention_days)).date_naive();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(date_str) = name_str.strip_prefix(LOG_FILE_PREFIX) else {
+            continue;
+        };
+        if let Ok(file_date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+            && file_date < cutoff
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]

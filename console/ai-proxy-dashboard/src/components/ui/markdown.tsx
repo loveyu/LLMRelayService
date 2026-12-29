@@ -100,7 +100,12 @@ export function MarkdownRenderer({ text }: { text: string }) {
             <td className="border border-border px-2 py-1 align-top">{children}</td>
           ),
           img: ({ src, alt }) => (
-            <img src={typeof src === "string" ? src : undefined} alt={alt} className="max-w-full rounded" />
+            <img
+              src={typeof src === "string" ? src : undefined}
+              alt={alt}
+              referrerPolicy="no-referrer"
+              className="max-w-full rounded"
+            />
           ),
         }}
       >

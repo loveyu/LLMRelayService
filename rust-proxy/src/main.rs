@@ -36,6 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("IPC bridge started");
     let config_rx = bridge.config_rx;
     let ipc_sender = bridge.sender;
+    let ipc_shutdown = bridge.shutdown_handle;
 
     let routing = RoutingTable::from_payload(SyncConfigPayload::default());
     let app_state = Arc::new(AppState::new(routing, ipc_sender));
@@ -106,6 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Rust proxy listening on {addr}");
 
     axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    ipc_shutdown.shutdown().await;
 
     info!("Rust proxy shut down gracefully");
     Ok(())
@@ -225,9 +227,20 @@ async fn health_handler(
 
 async fn concurrency_rules_handler(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-) -> Json<serde_json::Value> {
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !provider_test::is_admin(&headers, &state.gateway_admin_key) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未授权" })),
+        )
+            .into_response();
+    }
     let rules = state.routing.read().await.concurrency_rules.clone();
-    Json(
-        serde_json::json!({ "rules": state.concurrency_limits.snapshot(&rules), "channels": state.concurrency_limits.channel_snapshot() }),
-    )
+    Json(serde_json::json!({
+        "rules": state.concurrency_limits.snapshot(&rules),
+        "channels": state.concurrency_limits.channel_snapshot(),
+    }))
+    .into_response()
 }

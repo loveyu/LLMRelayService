@@ -2,6 +2,7 @@
  * LLM Gateway - Bun Server 入口
  */
 
+import { timingSafeEqual } from 'node:crypto';
 import app from './index';
 import { startPerfMonitor } from './perf-monitor';
 import { runAutoModelSync } from './config';
@@ -11,9 +12,28 @@ import { primePricingCache, warmPricingCacheFromDb } from './pricing';
 import { initializeTokenEstimator } from './token-estimator';
 import { runMigrations, type MigrationStatus } from './db/migrate';
 import { getDatabaseUrl, getDbDriver, getSqliteFilePath } from './db/config';
+import { closeDbConnections } from './db/client';
+import { waitForPendingConsoleLogTasks } from './console-log-tasks';
 import postgres from 'postgres';
 import { createCorsPreflightResponse, withCorsHeaders } from './cors';
 import { initLoggerFromEnv, overrideConsole } from './logger';
+
+function isAuthorizedAdminRequest(req: Request): boolean {
+  const expected = process.env.GATEWAY_API_KEY ?? '';
+  if (!expected) return false;
+  const xApiKey = req.headers.get('x-api-key')?.trim() ?? '';
+  const authHeader = req.headers.get('authorization') ?? '';
+  const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? '';
+  const expectedBuf = Buffer.from(expected);
+  for (const candidate of [xApiKey, bearer]) {
+    if (!candidate) continue;
+    const candBuf = Buffer.from(candidate);
+    if (candBuf.length === expectedBuf.length && timingSafeEqual(candBuf, expectedBuf)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 initLoggerFromEnv();
 overrideConsole();
@@ -85,6 +105,7 @@ async function resetDatabaseSqlite(): Promise<{ success: boolean; message?: stri
     const { Database } = require('bun:sqlite') as typeof import('bun:sqlite');
     const db = new Database(getSqliteFilePath(databaseUrl), { create: true });
     try {
+      db.exec('PRAGMA busy_timeout = 5000;');
       db.exec('PRAGMA foreign_keys = OFF;');
       const tables = db
         .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -161,22 +182,28 @@ const bunServer = Bun.serve({
       return createCorsPreflightResponse(req);
     }
 
-    // 健康检查端点
+    // 健康检查端点（不向未授权请求泄露原始数据库异常明细）
     if (url.pathname === '/health') {
       const isHealthy = migrationStatus.state === 'success' || migrationStatus.state === 'skipped';
       return withCorsHeaders(Response.json({
         status: isHealthy ? 'ok' : 'degraded',
-        database: migrationStatus,
+        database: { state: migrationStatus.state },
       }, { status: isHealthy ? 200 : 503 }), req);
     }
 
     // 迁移失败时根路径显示指引页
     if (url.pathname === '/' && migrationStatus.state === 'failed') {
-      return withCorsHeaders(showMigrationGuide(migrationStatus as Extract<MigrationStatus, { state: 'failed' }>), req);
+      return withCorsHeaders(showMigrationGuide({ state: 'failed', error: '数据库初始化或迁移失败，请查看服务端日志。' }), req);
     }
 
-    // 数据库重置 API（仅在降级模式下可用）
+    // 数据库重置 API（仅在降级模式 + 显式开关 + 管理员密钥三重条件下可用）
     if (url.pathname === '/api/db/reset' && req.method === 'POST') {
+      if (process.env.ALLOW_DB_RESET !== 'true') {
+        return withCorsHeaders(Response.json({ error: '未启用数据库重置开关（需设置 ALLOW_DB_RESET=true）' }, { status: 403 }), req);
+      }
+      if (!isAuthorizedAdminRequest(req)) {
+        return withCorsHeaders(Response.json({ error: '未授权' }, { status: 401 }), req);
+      }
       if (migrationStatus.state !== 'failed') {
         return withCorsHeaders(Response.json({ error: '数据库状态正常，无需重置' }, { status: 400 }), req);
       }
@@ -305,27 +332,40 @@ import('./rust-process').then(({ startRustProxy: startRust, stopRustProxy }) => 
     });
   }).catch(() => {});
 
-  // Graceful shutdown: stop accepting new requests, drain in-flight, then stop Rust
+  // Graceful shutdown: stop accepting new requests, stop Rust, drain IPC & DB writes, then exit
   let shuttingDown = false;
-  const GRACEFUL_TIMEOUT_MS = 15_000;
+  const GRACEFUL_TIMEOUT_MS = 12_000;
   const doCleanup = () => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log('[server] Graceful shutdown initiated...');
     bunServer.stop(); // stop accepting new connections
 
-    // Poll until in-flight requests complete or timeout
-    const deadline = Date.now() + GRACEFUL_TIMEOUT_MS;
-    const drainAndExit = () => {
-      if (Date.now() >= deadline || bunServer.pendingRequests === 0) {
-        console.log(`[server] Draining done (${bunServer.pendingRequests} pending), exiting`);
-        stopRustProxy().catch(() => {});
-        process.exit(0);
-      } else {
-        setTimeout(drainAndExit, 100);
+    void (async () => {
+      const deadline = Date.now() + GRACEFUL_TIMEOUT_MS;
+      // 1. 先向 Rust 代理发送 SIGTERM 并等待其排空在途请求与尾日志
+      await stopRustProxy().catch(() => {});
+
+      // 2. 等待 TS 侧在途 HTTP 请求完成
+      while (Date.now() < deadline && bunServer.pendingRequests > 0) {
+        await new Promise((r) => setTimeout(r, 100));
       }
-    };
-    drainAndExit();
+
+      // 3. 等待 IPC 日志队列和待写 DB 任务落盘（受剩余超时保护）
+      const remainingMs = Math.max(500, deadline - Date.now());
+      await Promise.race([
+        Promise.allSettled([ipcQueue, waitForPendingConsoleLogTasks()]),
+        new Promise((r) => setTimeout(r, remainingMs)),
+      ]);
+
+      // 4. 断开 IPC 与数据库连接
+      const { stopRustBridge } = await import('./rust-bridge').catch(() => ({ stopRustBridge: () => {} }));
+      stopRustBridge();
+      await closeDbConnections().catch(() => {});
+
+      console.log(`[server] Draining done (${bunServer.pendingRequests} pending), exiting`);
+      process.exit(0);
+    })();
   };
   process.on('SIGTERM', doCleanup);
   process.on('SIGINT', doCleanup);
@@ -336,7 +376,7 @@ import('./rust-process').then(({ startRustProxy: startRust, stopRustProxy }) => 
 // 每 24h 自动同步开启了「自动同步上游模型」的渠道模型列表
 const AUTO_MODEL_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 if (migrationStatus.state === 'success' || migrationStatus.state === 'skipped') {
-  setInterval(() => {
+  const autoModelSyncTimer = setInterval(() => {
     runAutoModelSync()
       .then(({ synced, failed }) => {
         if (synced > 0 || failed > 0) {
@@ -347,6 +387,7 @@ if (migrationStatus.state === 'success' || migrationStatus.state === 'skipped') 
         console.warn('[auto-sync] 定时任务异常:', error instanceof Error ? error.message : error);
       });
   }, AUTO_MODEL_SYNC_INTERVAL_MS);
+  autoModelSyncTimer.unref();
 }
 
 // 并行从 models.dev 刷新 catalog（不阻塞启动，DB 缓存过期时才需要）

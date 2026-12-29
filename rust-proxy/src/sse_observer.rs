@@ -2,9 +2,9 @@ use bytes::Bytes;
 use futures::Stream;
 use serde_json::Value;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -52,6 +52,7 @@ impl PassthroughObserver {
     }
 
     pub fn observe_chunk(&mut self, chunk: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
         if self.truncated {
             return;
         }
@@ -59,16 +60,14 @@ impl PassthroughObserver {
         if self.first_chunk_at_ms.is_none() {
             self.first_chunk_at_ms = self.created_at_ms.checked_add(now);
         }
-        if self.total_bytes as usize + chunk.len() > MAX_BYTES {
+        if self.buffer.len() + chunk.len() > MAX_BYTES {
             let remaining = MAX_BYTES.saturating_sub(self.buffer.len());
             if remaining > 0 {
                 self.buffer.extend_from_slice(&chunk[..remaining]);
             }
-            self.total_bytes = MAX_BYTES as u64;
             self.truncated = true;
         } else {
             self.buffer.extend_from_slice(chunk);
-            self.total_bytes += chunk.len() as u64;
         }
         if self.first_token_at_ms.is_none() {
             let text = String::from_utf8_lossy(chunk);
@@ -131,11 +130,11 @@ impl<S> ObservingSseStream<S> {
 
 impl<S> Drop for ObservingSseStream<S> {
     fn drop(&mut self) {
-        if !self.finished
-            && let Ok(mut guard) = self.observer.try_lock()
-            && let Some(ref mut obs) = *guard
-        {
-            obs.mark_disconnect("client");
+        if !self.finished {
+            let mut guard = self.observer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut obs) = *guard {
+                obs.mark_disconnect("client");
+            }
         }
         self.notify.notify_one();
     }
@@ -151,22 +150,23 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
-                if let Ok(mut guard) = self.observer.try_lock()
-                    && let Some(ref mut obs) = *guard
-                {
+                let mut guard = self.observer.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut obs) = *guard {
                     if !obs.check_timeout() {
                         obs.observe_chunk(&chunk);
-                    } else if !obs.truncated {
+                    } else {
+                        obs.total_bytes = obs.total_bytes.saturating_add(chunk.len() as u64);
                         obs.truncated = true;
                     }
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(e))) => {
-                if let Ok(mut guard) = self.observer.try_lock()
-                    && let Some(ref mut obs) = *guard
                 {
-                    obs.mark_disconnect("upstream");
+                    let mut guard = self.observer.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut obs) = *guard {
+                        obs.mark_disconnect("upstream");
+                    }
                 }
                 self.finished = true;
                 Poll::Ready(Some(Err(axum::Error::new(format!("{e:?}")))))
@@ -397,7 +397,7 @@ mod tests {
         // Drop fires notify_one; Path B awaits this in production.
         handle.notify.notified().await;
 
-        let guard = handle.observer.lock().await;
+        let guard = handle.observer.lock().unwrap();
         let obs = guard.as_ref().expect("observer retained");
         assert!(obs.body_text().contains("\"content\":\"pong\""));
         assert!(obs.body_text().contains("[DONE]"));
@@ -423,7 +423,7 @@ mod tests {
         drop(stream);
         handle.notify.notified().await;
 
-        let guard = handle.observer.lock().await;
+        let guard = handle.observer.lock().unwrap();
         let obs = guard.as_ref().expect("observer retained");
         assert_eq!(obs.disconnect_source, Some("client"));
         assert!(obs.disconnected_at_ms.is_some());
@@ -439,7 +439,7 @@ mod tests {
         drop(stream);
         handle.notify.notified().await;
 
-        let guard = handle.observer.lock().await;
+        let guard = handle.observer.lock().unwrap();
         let obs = guard.as_ref().expect("observer retained");
         assert_eq!(obs.disconnect_source, Some("upstream"));
         assert!(obs.disconnected_at_ms.is_some());

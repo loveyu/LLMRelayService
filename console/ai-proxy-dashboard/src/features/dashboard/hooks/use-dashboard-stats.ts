@@ -19,9 +19,13 @@ export function useDashboardStats(onUnauthorized: () => void) {
   const [rangeFilter, setRangeFilter] = useState<DashboardRange>("24h")
 
   const loadIdRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
 
   const refresh = useCallback(
     async (options: { silent?: boolean } = {}) => {
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
       const loadId = ++loadIdRef.current
       const silent = options.silent ?? false
 
@@ -32,8 +36,8 @@ export function useDashboardStats(onUnauthorized: () => void) {
 
         const qs = query.toString()
         const [statsData, requestsData] = await Promise.all([
-          requestJson(`/__console/api/stats${qs ? `?${qs}` : ""}`),
-          requestJson(`/__console/api/requests${qs ? `?${qs}&` : "?"}limit=500`),
+          requestJson(`/__console/api/stats${qs ? `?${qs}` : ""}`, { signal: controller.signal }),
+          requestJson(`/__console/api/requests${qs ? `?${qs}&` : "?"}limit=500`, { signal: controller.signal }),
         ])
         if (loadId !== loadIdRef.current) return
 
@@ -41,6 +45,7 @@ export function useDashboardStats(onUnauthorized: () => void) {
         setStats(statsData.stats ?? { routes: [], models: [], clients: [] })
         setRequests(requestsData.requests ?? [])
       } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return
         if (loadId !== loadIdRef.current) return
         const message = error instanceof Error ? error.message : String(error)
         if (message === "unauthorized") {
@@ -59,13 +64,27 @@ export function useDashboardStats(onUnauthorized: () => void) {
 
   useEffect(() => {
     void refresh()
+    return () => {
+      abortRef.current?.abort()
+    }
   }, [refresh])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void refresh({ silent: true })
+      if (!document.hidden) {
+        void refresh({ silent: true })
+      }
     }, 5000)
-    return () => window.clearInterval(timer)
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refresh({ silent: true })
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", onVisibility)
+    }
   }, [refresh])
 
   return {

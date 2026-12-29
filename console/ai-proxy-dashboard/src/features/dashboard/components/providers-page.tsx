@@ -919,7 +919,7 @@ export function ProvidersPage({
       setDeleteDialogProvider(null)
       await loadProviders()
     } catch (err) {
-      // Error will be shown in dialog
+      toast.error(err instanceof Error ? err.message : String(err))
     } finally {
       setDeletePending(false)
     }

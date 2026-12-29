@@ -47,8 +47,14 @@ impl RateLimitCooldowns {
             return None;
         }
 
-        let entry = entries.get(&key)?;
-        entry.until.checked_duration_since(Instant::now())
+        let now = Instant::now();
+        if let Some(entry) = entries.get(&key) {
+            if let Some(remaining) = entry.until.checked_duration_since(now) {
+                return Some(remaining);
+            }
+            entries.remove(&key);
+        }
+        None
     }
 
     pub fn record_429(
@@ -77,8 +83,10 @@ impl RateLimitCooldowns {
             return Duration::ZERO;
         }
 
-        let consecutive_429s =
-            entries.get(&key).map_or(1, |entry| entry.consecutive_429s.saturating_add(1));
+        let consecutive_429s = match entries.get(&key) {
+            Some(entry) if entry.until > now => entry.consecutive_429s.saturating_add(1),
+            _ => 1,
+        };
         let duration = parse_retry_after(retry_after, wall_now)
             .unwrap_or_else(|| jittered_exponential_cooldown(&key, consecutive_429s, wall_now));
         entries.insert(key, CooldownEntry { consecutive_429s, until: now + duration, duration });
@@ -93,7 +101,8 @@ impl RateLimitCooldowns {
     pub fn list(&self) -> Vec<CooldownSnapshot> {
         let now = Instant::now();
         let wall_now = SystemTime::now();
-        let entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, entry| entry.until > now);
 
         let mut result: Vec<_> = entries
             .iter()

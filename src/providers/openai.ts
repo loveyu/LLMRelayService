@@ -31,11 +31,13 @@ function buildForwardHeaders(sourceHeaders: Headers, auth?: RouteAuthConfig): He
   forwardHeaders.delete('trailer');
   forwardHeaders.delete('transfer-encoding');
   forwardHeaders.delete('upgrade');
+  // 无条件剥离客户端网关凭据与控制台 Cookie，避免渠道未配置 auth 时外泄给上游
+  forwardHeaders.delete('authorization');
+  forwardHeaders.delete('x-api-key');
+  forwardHeaders.delete('cookie');
 
   if (auth) {
     const headerName = auth.header.toLowerCase();
-    forwardHeaders.delete('authorization');
-    forwardHeaders.delete('x-api-key');
     forwardHeaders.set(headerName, auth.value);
   }
 

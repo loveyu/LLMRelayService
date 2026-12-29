@@ -1,12 +1,12 @@
 import { calculateCostWithPricing, ensurePricingLoaded, getModelPricing, type CostBreakdown, type ModelPricing } from './pricing';
 import { detectRequestKindForProvider } from './providers';
 import type { DetectedRequestKind } from './providers';
-import { createDbClient } from './db/client';
-import { getDatabaseUrl, getDbDriver } from './db/config';
+import { createDbClient, getSqliteDatabase } from './db/client';
+import { getDatabaseUrl, getDbDriver, getSqliteFilePath } from './db/config';
 import { isTrustedTestDatabaseUrl } from './db/test-database';
 
 import { consoleRequests, consoleApiKeys } from './db/schema';
-import { eq, ne, desc, asc, and, or, sql, count, gte, isNotNull, isNull, like, lte, notInArray, type SQL } from 'drizzle-orm';
+import { eq, ne, desc, asc, and, or, sql, count, gte, isNotNull, isNull, like, lte, type SQL } from 'drizzle-orm';
 import { elapsedPerfMs, getMaxPerfPhase, nowPerfMs, shouldLogBackgroundPerf } from './perf-detail';
 import { recordBackgroundPerfSample } from './perf-monitor';
 import { getModelOverrideKey, listModelMetadataOverrides, type ModelMetadataOverride } from './model-metadata-overrides';
@@ -364,7 +364,7 @@ export interface ConsoleOverview {
   avg_first_token_ms: number | null;
   avg_duration_ms: number | null;
   avg_generation_ms: number | null;
-  storage_backend: 'postgresql';
+  storage_backend: 'postgresql' | 'sqlite';
   retention_max_records: number;
 }
 
@@ -687,11 +687,30 @@ function isUsageCacheHit(
     : usage.cache_read_input_tokens > 0;
 }
 
+const SENSITIVE_DB_HEADERS = new Set([
+  'authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'api-key',
+  'x-auth-token',
+  'cookie',
+  'set-cookie',
+  'proxy-authorization',
+]);
+
+function sanitizeHeadersForStorage<T extends Record<string, unknown> | null | undefined>(headers: T): T {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return headers;
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    sanitized[key] = SENSITIVE_DB_HEADERS.has(key.toLowerCase()) ? '[REDACTED]' : value;
+  }
+  return sanitized as T;
+}
+
 function updateUsageAccumulator(
   accumulator: UsageAccumulator,
   row: ConsoleUsageRow,
-  model: string,
-  overrides?: Map<string, ModelMetadataOverride>,
+  rowCost: CostBreakdown | null,
 ) {
   accumulator.requests += 1;
   if (row.response_status != null && row.response_status >= 400) {
@@ -713,27 +732,12 @@ function updateUsageAccumulator(
   accumulator.total_tokens += row.total_tokens;
   accumulator.last_seen_at = Math.max(accumulator.last_seen_at, row.created_at);
 
-  if (model) {
-    const cost = calculateCostWithPricing({
-      input_tokens: row.input_tokens,
-      output_tokens: row.output_tokens,
-      cache_creation_input_tokens: row.cache_creation_input_tokens,
-      cache_read_input_tokens: row.cache_read_input_tokens,
-      cached_input_tokens: row.cached_input_tokens,
-      ephemeral_5m_input_tokens: row.ephemeral_5m_input_tokens,
-      ephemeral_1h_input_tokens: row.ephemeral_1h_input_tokens,
-    }, resolveRowPricing(
-      row.cost_pricing_json,
-      row.route_prefix,
-      getPricingModelCandidates(row.response_model, row.request_model),
-      overrides,
-    )?.pricing, row.upstream_type);
-
-    accumulator.total_cost += cost.total_cost;
-    accumulator.total_input_cost += cost.input_cost;
-    accumulator.total_output_cost += cost.output_cost;
-    accumulator.total_cache_read_cost += cost.cache_read_cost;
-    accumulator.total_cache_write_cost += cost.cache_write_cost;
+  if (rowCost) {
+    accumulator.total_cost += rowCost.total_cost;
+    accumulator.total_input_cost += rowCost.input_cost;
+    accumulator.total_output_cost += rowCost.output_cost;
+    accumulator.total_cache_read_cost += rowCost.cache_read_cost;
+    accumulator.total_cache_write_cost += rowCost.cache_write_cost;
   }
 
   const firstChunkLatency = row.first_chunk_at == null ? null : row.first_chunk_at - row.created_at;
@@ -774,7 +778,7 @@ function usageAccumulatorToOverview(accumulator: UsageAccumulator): ConsoleOverv
     avg_first_token_ms: roundAverage(accumulator.first_token_latency_total, accumulator.first_token_latency_count),
     avg_duration_ms: roundAverage(accumulator.duration_total, accumulator.duration_count),
     avg_generation_ms: roundAverage(accumulator.generation_total, accumulator.generation_count),
-    storage_backend: 'postgresql',
+    storage_backend: getDbDriver() === 'sqlite' ? 'sqlite' : 'postgresql',
     retention_max_records: MAX_DEBUG_RECORDS,
   };
 }
@@ -935,18 +939,36 @@ async function buildUsageStats(filters?: ConsoleQueryFilters): Promise<ConsoleUs
       failovers += 1;
     }
 
-    updateUsageAccumulator(overviewAccumulator, row, model, overrides);
+    // 每行只解析一次定价快照并计算一次费用，避免 5 路聚合重复 JSON.parse
+    const rowCost = model
+      ? calculateCostWithPricing({
+          input_tokens: row.input_tokens,
+          output_tokens: row.output_tokens,
+          cache_creation_input_tokens: row.cache_creation_input_tokens,
+          cache_read_input_tokens: row.cache_read_input_tokens,
+          cached_input_tokens: row.cached_input_tokens,
+          ephemeral_5m_input_tokens: row.ephemeral_5m_input_tokens,
+          ephemeral_1h_input_tokens: row.ephemeral_1h_input_tokens,
+        }, resolveRowPricing(
+          row.cost_pricing_json,
+          row.route_prefix,
+          getPricingModelCandidates(row.response_model, row.request_model),
+          overrides,
+        )?.pricing, row.upstream_type)
+      : null;
+
+    updateUsageAccumulator(overviewAccumulator, row, rowCost);
 
     const routeAccumulator = routeMap.get(row.route_prefix) ?? createUsageAccumulator();
-    updateUsageAccumulator(routeAccumulator, row, model, overrides);
+    updateUsageAccumulator(routeAccumulator, row, rowCost);
     routeMap.set(row.route_prefix, routeAccumulator);
 
     const modelAccumulator = modelMap.get(model) ?? createUsageAccumulator();
-    updateUsageAccumulator(modelAccumulator, row, model, overrides);
+    updateUsageAccumulator(modelAccumulator, row, rowCost);
     modelMap.set(model, modelAccumulator);
 
     const clientAccumulator = clientMap.get(clientBucketKey) ?? createUsageAccumulator();
-    updateUsageAccumulator(clientAccumulator, row, model, overrides);
+    updateUsageAccumulator(clientAccumulator, row, rowCost);
     clientMap.set(clientBucketKey, clientAccumulator);
 
     const bucketStart = floorToUsageBucket(row.created_at, bucketSizeMs);
@@ -956,22 +978,8 @@ async function buildUsageStats(filters?: ConsoleQueryFilters): Promise<ConsoleUs
     if (row.response_status != null && row.response_status >= 400) {
       point.errors += 1;
     }
-    if (model) {
-      const cost = calculateCostWithPricing({
-        input_tokens: row.input_tokens,
-        output_tokens: row.output_tokens,
-        cache_creation_input_tokens: row.cache_creation_input_tokens,
-        cache_read_input_tokens: row.cache_read_input_tokens,
-        cached_input_tokens: row.cached_input_tokens,
-        ephemeral_5m_input_tokens: row.ephemeral_5m_input_tokens,
-        ephemeral_1h_input_tokens: row.ephemeral_1h_input_tokens,
-      }, resolveRowPricing(
-        row.cost_pricing_json,
-        row.route_prefix,
-        getPricingModelCandidates(row.response_model, row.request_model),
-        overrides,
-      )?.pricing, row.upstream_type);
-      point.total_cost += cost.total_cost;
+    if (rowCost) {
+      point.total_cost += rowCost.total_cost;
     }
     timeSeriesMap.set(bucketStart, point);
   }
@@ -1571,23 +1579,30 @@ const CLEANUP_INTERVAL_MS = 60_000;
 let lastCleanupAt = 0;
 let cleanupRunning = false;
 
-async function cleanupOldRows(): Promise<void> {
+function scheduleCleanupOldRows(): void {
   const now = Date.now();
   if (now - lastCleanupAt < CLEANUP_INTERVAL_MS || cleanupRunning) return;
-
   cleanupRunning = true;
-  try {
-    const retainedRequestIds = db.select({ requestId: consoleRequests.requestId })
-      .from(consoleRequests)
-      .orderBy(desc(consoleRequests.createdAt))
-      .limit(MAX_DEBUG_RECORDS);
-
-    await db.delete(consoleRequests)
-      .where(notInArray(consoleRequests.requestId, retainedRequestIds));
-    lastCleanupAt = Date.now();
-  } finally {
-    cleanupRunning = false;
-  }
+  void (async () => {
+    try {
+      // 先用索引定位第 MAX_DEBUG_RECORDS+1 条记录的时间戳；未超限时 O(1) 短路，避免 5 万行 NOT IN 全表扫描
+      const cutoffRows = await db.select({ createdAt: consoleRequests.createdAt })
+        .from(consoleRequests)
+        .orderBy(desc(consoleRequests.createdAt))
+        .limit(1)
+        .offset(MAX_DEBUG_RECORDS);
+      const cutoffCreatedAt = cutoffRows[0]?.createdAt;
+      if (cutoffCreatedAt != null) {
+        await db.delete(consoleRequests)
+          .where(lte(consoleRequests.createdAt, cutoffCreatedAt));
+      }
+      lastCleanupAt = Date.now();
+    } catch (error) {
+      console.warn('[CONSOLE_DB_CLEANUP_ERR]', error);
+    } finally {
+      cleanupRunning = false;
+    }
+  })();
 }
 
 function normalizeLimit(limit: number): number {
@@ -1597,7 +1612,7 @@ function normalizeLimit(limit: number): number {
 
 function normalizeOffset(offset: number): number {
   if (!Number.isFinite(offset)) return 0;
-  return Math.max(0, Math.trunc(offset));
+  return Math.min(MAX_DEBUG_RECORDS, Math.max(0, Math.trunc(offset)));
 }
 
 // Resolve the pricing that applies to a request at response time. The returned snapshot
@@ -1628,6 +1643,25 @@ async function resolveRequestPricing(
   };
 }
 
+let quotaSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function notifyRustQuotaChanged(): void {
+  if (quotaSyncTimer) return;
+  quotaSyncTimer = setTimeout(() => {
+    quotaSyncTimer = null;
+    import('./rust-bridge')
+      .then(({ isBridgeConnected, syncConfigToRust }) => {
+        if (isBridgeConnected()) {
+          return syncConfigToRust();
+        }
+      })
+      .catch(() => {});
+  }, 500);
+  if (typeof quotaSyncTimer === 'object' && 'unref' in quotaSyncTimer) {
+    quotaSyncTimer.unref();
+  }
+}
+
 async function syncApiKeyQuotaCharge(
   requestId: string,
   responseUsage: ResponseUsageForConsole,
@@ -1638,11 +1672,12 @@ async function syncApiKeyQuotaCharge(
   const chargedMicrousd = usdCostToChargeMicrousd(cost.total_cost);
 
   if (getDbDriver() === 'sqlite') {
-    await syncApiKeyQuotaChargeSqlite(requestId, chargedMicrousd);
+    const quotaChanged = syncApiKeyQuotaChargeSqlite(requestId, chargedMicrousd);
+    if (quotaChanged) notifyRustQuotaChanged();
     return;
   }
 
-  await db.execute(sql`
+  const rows = await db.execute(sql`
     WITH target AS (
       SELECT request_id, api_key_id, quota_charged_microusd
       FROM console_requests
@@ -1663,35 +1698,44 @@ async function syncApiKeyQuotaCharge(
     WHERE k.id = updated_request.api_key_id
       AND updated_request.api_key_id IS NOT NULL
       AND updated_request.delta <> 0
+    RETURNING k.cost_quota_microusd AS cost_quota_microusd, k.cost_used_microusd AS cost_used_microusd
   `);
+
+  const updated = (rows as unknown as Array<{ cost_quota_microusd?: unknown; cost_used_microusd?: unknown }>)[0];
+  if (updated && updated.cost_quota_microusd != null && Number(updated.cost_used_microusd ?? 0) >= Number(updated.cost_quota_microusd)) {
+    notifyRustQuotaChanged();
+  }
 }
 
-// SQLite lacks `UPDATE ... FROM ... RETURNING` in a CTE, `FOR UPDATE` row locks
-// and `GREATEST`. bun:sqlite serializes writes, and each statement below is
-// individually atomic — the key increment is a single read-modify-write SQL
-// statement, so concurrent charges against the same key still compose without
-// lost updates. `delta` is derived from the request's own persisted charge, so
-// re-running for the same request is idempotent.
-async function syncApiKeyQuotaChargeSqlite(requestId: string, chargedMicrousd: number): Promise<void> {
-  const rows = await db
-    .select({ apiKeyId: consoleRequests.apiKeyId, quotaCharged: consoleRequests.quotaChargedMicrousd })
-    .from(consoleRequests)
-    .where(eq(consoleRequests.requestId, requestId));
-  const row = rows[0];
-  if (!row) return;
+// SQLite 事务内同步完成读-改-写，消除并发重复处理同一 request_id 的双扣竞态。
+function syncApiKeyQuotaChargeSqlite(requestId: string, chargedMicrousd: number): boolean {
+  const sqliteDb = getSqliteDatabase(getSqliteFilePath(getDatabaseUrl()));
+  let exhausted = false;
+  const runTx = sqliteDb.transaction(() => {
+    const row = sqliteDb
+      .query('SELECT api_key_id, quota_charged_microusd FROM console_requests WHERE request_id = ?')
+      .get(requestId) as { api_key_id: string | null; quota_charged_microusd: number } | null;
+    if (!row) return;
 
-  await db
-    .update(consoleRequests)
-    .set({ quotaChargedMicrousd: chargedMicrousd })
-    .where(eq(consoleRequests.requestId, requestId));
+    sqliteDb
+      .query('UPDATE console_requests SET quota_charged_microusd = ? WHERE request_id = ?')
+      .run(chargedMicrousd, requestId);
 
-  const delta = chargedMicrousd - row.quotaCharged;
-  if (row.apiKeyId && delta !== 0) {
-    await db
-      .update(consoleApiKeys)
-      .set({ costUsedMicrousd: sql`MAX(0, ${consoleApiKeys.costUsedMicrousd} + ${delta})` })
-      .where(eq(consoleApiKeys.id, row.apiKeyId));
-  }
+    const delta = chargedMicrousd - Number(row.quota_charged_microusd ?? 0);
+    if (row.api_key_id && delta !== 0) {
+      sqliteDb
+        .query('UPDATE console_api_keys SET cost_used_microusd = MAX(0, cost_used_microusd + ?) WHERE id = ?')
+        .run(delta, row.api_key_id);
+      const keyRow = sqliteDb
+        .query('SELECT cost_quota_microusd, cost_used_microusd FROM console_api_keys WHERE id = ?')
+        .get(row.api_key_id) as { cost_quota_microusd: number | null; cost_used_microusd: number } | null;
+      if (keyRow && keyRow.cost_quota_microusd != null && keyRow.cost_used_microusd >= keyRow.cost_quota_microusd) {
+        exhausted = true;
+      }
+    }
+  });
+  runTx();
+  return exhausted;
 }
 
 export async function saveConsoleRequest(record: ConsoleRequestSnapshotInput): Promise<void> {
@@ -1728,8 +1772,8 @@ export async function saveConsoleRequest(record: ConsoleRequestSnapshotInput): P
       forwardedPayload: record.forwarded_payload,
       forwardedPayloadTruncated: record.forwarded_payload_truncated ? 1 : 0,
       forwardedSummaryJson: serializeJson(record.forwarded_summary),
-      originalHeadersJson: serializeJson(record.original_headers),
-      forwardHeadersJson: serializeJson(record.forward_headers),
+      originalHeadersJson: serializeJson(sanitizeHeadersForStorage(record.original_headers)),
+      forwardHeadersJson: serializeJson(sanitizeHeadersForStorage(record.forward_headers as unknown as Record<string, unknown>)),
       responseHeadersJson: null,
       failoverFrom: record.failover_from ?? null,
       failoverChainJson: serializeJson(record.failover_chain.length > 0 ? record.failover_chain : null),
@@ -1757,8 +1801,8 @@ export async function saveConsoleRequest(record: ConsoleRequestSnapshotInput): P
         forwardedPayload: record.forwarded_payload,
         forwardedPayloadTruncated: record.forwarded_payload_truncated ? 1 : 0,
         forwardedSummaryJson: serializeJson(record.forwarded_summary),
-        originalHeadersJson: serializeJson(record.original_headers),
-        forwardHeadersJson: serializeJson(record.forward_headers),
+        originalHeadersJson: serializeJson(sanitizeHeadersForStorage(record.original_headers)),
+        forwardHeadersJson: serializeJson(sanitizeHeadersForStorage(record.forward_headers as unknown as Record<string, unknown>)),
         failoverFrom: record.failover_from ?? null,
         failoverChainJson: serializeJson(record.failover_chain.length > 0 ? record.failover_chain : null),
         originalRoutePrefix: record.original_route_prefix ?? null,
@@ -1773,9 +1817,8 @@ export async function saveConsoleRequest(record: ConsoleRequestSnapshotInput): P
     });
     phaseDurations.db_tx_ms = elapsedPerfMs(txStart);
 
-    const cleanupStart = nowPerfMs();
-    await cleanupOldRows();
-    phaseDurations.cleanup_ms = elapsedPerfMs(cleanupStart);
+    // 异步后台触发保留数清理，不阻塞当前请求/IPC 串行写队列
+    scheduleCleanupOldRows();
 
     const totalMs = elapsedPerfMs(totalStart);
     const slowestPhase = getMaxPerfPhase(phaseDurations);
@@ -1806,8 +1849,8 @@ export async function saveConsoleInitialRateLimitSnapshot(
         initialRateLimitTargetUrl: sql`CASE WHEN ${consoleRequests.initialRateLimitTargetUrl} IS NULL THEN ${record.target_url} ELSE ${consoleRequests.initialRateLimitTargetUrl} END`,
         initialRateLimitRequestModel: sql`CASE WHEN ${consoleRequests.initialRateLimitRequestModel} IS NULL THEN ${record.request_model} ELSE ${consoleRequests.initialRateLimitRequestModel} END`,
         initialRateLimitForwardedPayload: sql`CASE WHEN ${consoleRequests.initialRateLimitRoutePrefix} IS NULL THEN ${record.forwarded_payload} ELSE ${consoleRequests.initialRateLimitForwardedPayload} END`,
-        initialRateLimitForwardedHeadersJson: sql`CASE WHEN ${consoleRequests.initialRateLimitRoutePrefix} IS NULL THEN ${serializeJson(record.forward_headers)} ELSE ${consoleRequests.initialRateLimitForwardedHeadersJson} END`,
-        initialRateLimitResponseHeadersJson: sql`CASE WHEN ${consoleRequests.initialRateLimitRoutePrefix} IS NULL THEN ${serializeJson(record.response_headers)} ELSE ${consoleRequests.initialRateLimitResponseHeadersJson} END`,
+        initialRateLimitForwardedHeadersJson: sql`CASE WHEN ${consoleRequests.initialRateLimitRoutePrefix} IS NULL THEN ${serializeJson(sanitizeHeadersForStorage(record.forward_headers))} ELSE ${consoleRequests.initialRateLimitForwardedHeadersJson} END`,
+        initialRateLimitResponseHeadersJson: sql`CASE WHEN ${consoleRequests.initialRateLimitRoutePrefix} IS NULL THEN ${serializeJson(sanitizeHeadersForStorage(record.response_headers))} ELSE ${consoleRequests.initialRateLimitResponseHeadersJson} END`,
         initialRateLimitResponsePayload: sql`CASE WHEN ${consoleRequests.initialRateLimitRoutePrefix} IS NULL THEN ${record.response_payload} ELSE ${consoleRequests.initialRateLimitResponsePayload} END`,
         initialRateLimitResponsePayloadTruncated: sql`CASE WHEN ${consoleRequests.initialRateLimitRoutePrefix} IS NULL THEN ${record.response_payload_truncated ? 1 : 0} ELSE ${consoleRequests.initialRateLimitResponsePayloadTruncated} END`,
       })
@@ -1835,7 +1878,7 @@ export async function saveConsoleResponse(record: ConsoleResponseSnapshotInput):
         initialResponseStatus: sql`CASE WHEN ${consoleRequests.initialResponseStatus} = 0 THEN ${record.response_status} ELSE ${consoleRequests.initialResponseStatus} END`,
         initialResponseStatusText: sql`CASE WHEN ${consoleRequests.initialResponseStatus} = 0 THEN ${record.response_status_text} ELSE ${consoleRequests.initialResponseStatusText} END`,
         initialCompletedAt: sql`CASE WHEN ${consoleRequests.initialCompletedAt} = 0 THEN ${timing.completed_at ?? 0} ELSE ${consoleRequests.initialCompletedAt} END`,
-        responseHeadersJson: serializeJson(record.response_headers ?? null),
+        responseHeadersJson: serializeJson(sanitizeHeadersForStorage(record.response_headers ?? null)),
         responsePayload: record.response_payload,
         responsePayloadTruncated: record.response_payload_truncated ? 1 : 0,
         responsePayloadTruncationReason: record.response_payload_truncation_reason ?? null,
@@ -1910,72 +1953,70 @@ export async function listConsoleRequests(
 
   const orderByExpr = sortOrder === 'asc' ? asc(orderByColumn) : desc(orderByColumn);
 
-  // 查询数据
-  const rows = await db.select({
-    request_id: consoleRequests.requestId,
-    created_at: consoleRequests.createdAt,
-    route_prefix: consoleRequests.routePrefix,
-    upstream_type: consoleRequests.upstreamType,
-    path: consoleRequests.path,
-    target_url: consoleRequests.targetUrl,
-    request_model: consoleRequests.requestModel,
-    upstream_request_model: consoleRequests.upstreamRequestModel,
-    api_key_id: consoleRequests.apiKeyId,
-    api_key_name: consoleRequests.apiKeyName,
-    source_request_type: consoleRequests.sourceRequestType,
-    forwarded_summary_json: consoleRequests.forwardedSummaryJson,
-    response_status: consoleRequests.responseStatus,
-    response_status_text: consoleRequests.responseStatusText,
-    initial_response_status: consoleRequests.initialResponseStatus,
-    initial_response_status_text: consoleRequests.initialResponseStatusText,
-    initial_completed_at: consoleRequests.initialCompletedAt,
-    response_payload_truncated: consoleRequests.responsePayloadTruncated,
-    response_payload_truncation_reason: consoleRequests.responsePayloadTruncationReason,
-    response_body_bytes: consoleRequests.responseBodyBytes,
-    first_chunk_at: consoleRequests.firstChunkAt,
-    first_token_at: consoleRequests.firstTokenAt,
-    completed_at: consoleRequests.completedAt,
-    disconnect_source: consoleRequests.disconnectSource,
-    disconnected_at: consoleRequests.disconnectedAt,
-    has_streaming_content: consoleRequests.hasStreamingContent,
-    response_model: consoleRequests.responseModel,
-    stop_reason: consoleRequests.stopReason,
-    input_tokens: consoleRequests.inputTokens,
-    output_tokens: consoleRequests.outputTokens,
-    total_tokens: consoleRequests.totalTokens,
-    cache_creation_input_tokens: consoleRequests.cacheCreationInputTokens,
-    cache_read_input_tokens: consoleRequests.cacheReadInputTokens,
-    cached_input_tokens: consoleRequests.cachedInputTokens,
-    reasoning_output_tokens: consoleRequests.reasoningOutputTokens,
-    ephemeral_5m_input_tokens: consoleRequests.ephemeral5mInputTokens,
-    ephemeral_1h_input_tokens: consoleRequests.ephemeral1hInputTokens,
-    token_usage_estimated: consoleRequests.tokenUsageEstimated,
-    cost_pricing_json: consoleRequests.costPricingJson,
-    failover_from: consoleRequests.failoverFrom,
-    failover_chain_json: consoleRequests.failoverChainJson,
-    original_route_prefix: consoleRequests.originalRoutePrefix,
-    original_request_model: consoleRequests.originalRequestModel,
-    failover_reason: consoleRequests.failoverReason,
-    retry_attempt: consoleRequests.retryAttempt,
-  })
-    .from(consoleRequests)
-    .where(buildRequestWhere(filters))
-    .orderBy(orderByExpr)
-    .limit(safeLimit)
-    .offset(safeOffset);
+  const whereClause = buildRequestWhere(filters);
 
-  // 查询总数
-  const countResult = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(consoleRequests)
-    .where(buildRequestWhere(filters));
-
-  const total = Number(countResult[0]?.count) || 0;
-
-  const [overrides] = await Promise.all([
+  // 并行查询分页数据、总数与元数据覆盖，消除串行往返
+  const [rows, countResult, overrides] = await Promise.all([
+    db.select({
+      request_id: consoleRequests.requestId,
+      created_at: consoleRequests.createdAt,
+      route_prefix: consoleRequests.routePrefix,
+      upstream_type: consoleRequests.upstreamType,
+      path: consoleRequests.path,
+      target_url: consoleRequests.targetUrl,
+      request_model: consoleRequests.requestModel,
+      upstream_request_model: consoleRequests.upstreamRequestModel,
+      api_key_id: consoleRequests.apiKeyId,
+      api_key_name: consoleRequests.apiKeyName,
+      source_request_type: consoleRequests.sourceRequestType,
+      forwarded_summary_json: consoleRequests.forwardedSummaryJson,
+      response_status: consoleRequests.responseStatus,
+      response_status_text: consoleRequests.responseStatusText,
+      initial_response_status: consoleRequests.initialResponseStatus,
+      initial_response_status_text: consoleRequests.initialResponseStatusText,
+      initial_completed_at: consoleRequests.initialCompletedAt,
+      response_payload_truncated: consoleRequests.responsePayloadTruncated,
+      response_payload_truncation_reason: consoleRequests.responsePayloadTruncationReason,
+      response_body_bytes: consoleRequests.responseBodyBytes,
+      first_chunk_at: consoleRequests.firstChunkAt,
+      first_token_at: consoleRequests.firstTokenAt,
+      completed_at: consoleRequests.completedAt,
+      disconnect_source: consoleRequests.disconnectSource,
+      disconnected_at: consoleRequests.disconnectedAt,
+      has_streaming_content: consoleRequests.hasStreamingContent,
+      response_model: consoleRequests.responseModel,
+      stop_reason: consoleRequests.stopReason,
+      input_tokens: consoleRequests.inputTokens,
+      output_tokens: consoleRequests.outputTokens,
+      total_tokens: consoleRequests.totalTokens,
+      cache_creation_input_tokens: consoleRequests.cacheCreationInputTokens,
+      cache_read_input_tokens: consoleRequests.cacheReadInputTokens,
+      cached_input_tokens: consoleRequests.cachedInputTokens,
+      reasoning_output_tokens: consoleRequests.reasoningOutputTokens,
+      ephemeral_5m_input_tokens: consoleRequests.ephemeral5mInputTokens,
+      ephemeral_1h_input_tokens: consoleRequests.ephemeral1hInputTokens,
+      token_usage_estimated: consoleRequests.tokenUsageEstimated,
+      cost_pricing_json: consoleRequests.costPricingJson,
+      failover_from: consoleRequests.failoverFrom,
+      failover_chain_json: consoleRequests.failoverChainJson,
+      original_route_prefix: consoleRequests.originalRoutePrefix,
+      original_request_model: consoleRequests.originalRequestModel,
+      failover_reason: consoleRequests.failoverReason,
+      retry_attempt: consoleRequests.retryAttempt,
+    })
+      .from(consoleRequests)
+      .where(whereClause)
+      .orderBy(orderByExpr)
+      .limit(safeLimit)
+      .offset(safeOffset),
+    db.select({ count: sql<number>`count(*)` })
+      .from(consoleRequests)
+      .where(whereClause),
     listModelMetadataOverrides(),
     ensurePricingLoadedSafely({ scope: 'request_list' }),
   ]);
+
+  const total = Number(countResult[0]?.count) || 0;
 
   return {
     requests: rows.map((row) => mapListRow(row, overrides)),
@@ -2080,11 +2121,14 @@ export interface ProviderRecentHttpStatuses {
  * 一次查询取出渠道整体及「渠道 + 模型」两个维度的最近 HTTP 结果。
  * 连通性测试是合成请求，不计入真实流量状态。
  */
-export async function getProviderRecentHttpStatuses(limit = 3): Promise<ProviderRecentHttpStatuses> {
+export async function getProviderRecentHttpStatuses(limit = 3, sinceMs?: number): Promise<ProviderRecentHttpStatuses> {
   await consoleStoreReady;
   const normalizedLimit = Number.isFinite(limit)
     ? Math.min(10, Math.max(1, Math.trunc(limit)))
     : 3;
+  const sinceCondition = sinceMs != null && Number.isFinite(sinceMs)
+    ? gte(consoleRequests.createdAt, Math.trunc(sinceMs))
+    : undefined;
   const providerRoute = sql<string>`CASE
     WHEN ${consoleRequests.initialResponseStatus} > 0
       AND ${consoleRequests.originalRoutePrefix} IS NOT NULL
@@ -2126,6 +2170,7 @@ export async function getProviderRecentHttpStatuses(limit = 3): Promise<Provider
   })
     .from(consoleRequests)
     .where(and(
+      sinceCondition,
       or(sql`${consoleRequests.initialResponseStatus} > 0`, isNotNull(consoleRequests.responseStatus)),
       excludeConnectivityTests(),
     ))
@@ -2164,6 +2209,7 @@ export async function getProviderRecentHttpStatuses(limit = 3): Promise<Provider
   })
     .from(consoleRequests)
     .where(and(
+      sinceCondition,
       sql`${consoleRequests.initialResponseStatus} > 0`,
       isNotNull(consoleRequests.responseStatus),
       hasDistinctFinalAttempt,
@@ -2236,36 +2282,29 @@ export interface ConsoleFilterOptions {
 export async function getConsoleFilterOptions(): Promise<ConsoleFilterOptions> {
   await consoleStoreReady;
 
-  // 同时返回最终路由与首次失败路由，确保“错误”筛选可选到已被 fallback 恢复的原渠道。
-  const routeRows = await db
-    .selectDistinct({
+  // 并行查询路由、模型、API Key 名称与匿名存在性（匿名探测用 LIMIT 1 替代全表 COUNT(*)）
+  const [routeRows, modelRows, keyNameRows, anonymousProbe] = await Promise.all([
+    db.selectDistinct({
       route: consoleRequests.routePrefix,
       originalRoute: consoleRequests.originalRoutePrefix,
     })
-    .from(consoleRequests);
-
-  // 查询最终模型与首次失败模型（最终模型仍使用 model bucket）。
-  const modelRows = await db
-    .selectDistinct({
+      .from(consoleRequests),
+    db.selectDistinct({
       model: getModelBucketExpression(),
       originalModel: consoleRequests.originalRequestModel,
     })
-    .from(consoleRequests);
+      .from(consoleRequests),
+    db.selectDistinct({ apiKeyName: consoleRequests.apiKeyName })
+      .from(consoleRequests)
+      .where(isNotNull(consoleRequests.apiKeyName))
+      .orderBy(consoleRequests.apiKeyName),
+    db.select({ requestId: consoleRequests.requestId })
+      .from(consoleRequests)
+      .where(isNull(consoleRequests.apiKeyName))
+      .limit(1),
+  ]);
 
-  // 查询所有不同的 api_key_name（已使用 API Key 的请求）
-  const keyNameRows = await db
-    .selectDistinct({ apiKeyName: consoleRequests.apiKeyName })
-    .from(consoleRequests)
-    .where(isNotNull(consoleRequests.apiKeyName))
-    .orderBy(consoleRequests.apiKeyName);
-
-  // 检查是否存在匿名（无 API Key）请求
-  const anonymousCount = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(consoleRequests)
-    .where(isNull(consoleRequests.apiKeyName));
-
-  const hasAnonymous = Number(anonymousCount[0]?.count) > 0;
+  const hasAnonymous = anonymousProbe.length > 0;
 
   const clients: ConsoleFilterOptions['clients'] = [];
   if (hasAnonymous) {

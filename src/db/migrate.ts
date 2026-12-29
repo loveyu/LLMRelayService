@@ -5,6 +5,7 @@ import postgres from 'postgres';
 import { dirname } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { getDatabaseUrl, getDbDriver, getSqliteFilePath } from './config';
+import { getSqliteDatabase } from './client';
 import { TEST_DATABASE_URL } from './test-database';
 
 export type MigrationStatus =
@@ -76,13 +77,17 @@ async function runSqliteMigrations(databaseUrl: string): Promise<MigrationStatus
   const { migrate: migrateSqlite } = require('drizzle-orm/bun-sqlite/migrator') as typeof import('drizzle-orm/bun-sqlite/migrator');
 
   const filePath = getSqliteFilePath(databaseUrl);
-  if (filePath !== ':memory:') {
+  const isMemory = filePath === ':memory:';
+  if (!isMemory) {
     mkdirSync(dirname(filePath), { recursive: true });
   }
-  const sqliteDb = new Database(filePath, { create: true });
+  // 内存库必须直接迁移共享实例，否则 close() 后迁移表结构立即丢失
+  const sqliteDb = isMemory ? getSqliteDatabase(filePath) : new Database(filePath, { create: true });
   try {
-    sqliteDb.exec('PRAGMA journal_mode = WAL;');
-    sqliteDb.exec('PRAGMA busy_timeout = 5000;');
+    if (!isMemory) {
+      sqliteDb.exec('PRAGMA journal_mode = WAL;');
+      sqliteDb.exec('PRAGMA busy_timeout = 5000;');
+    }
     const db = drizzleSqlite(sqliteDb);
     console.info('[DB] Running migrations (sqlite)...');
     migrateSqlite(db, { migrationsFolder: SQLITE_MIGRATIONS_FOLDER });
@@ -93,7 +98,9 @@ async function runSqliteMigrations(databaseUrl: string): Promise<MigrationStatus
     console.error('[DB] Migration failed:', errorMessage);
     return { state: 'failed', error: errorMessage };
   } finally {
-    sqliteDb.close();
+    if (!isMemory) {
+      sqliteDb.close();
+    }
   }
 }
 
@@ -141,7 +148,12 @@ export async function runMigrations(databaseUrl = getDatabaseUrl(), force = fals
   })();
 
   migrationPromises.set(databaseUrl, migrationPromise);
-  migrationPromise.catch(() => {
+  migrationPromise.then((status) => {
+    // 失败结果不永久缓存，允许后续重试恢复
+    if (status.state === 'failed' && migrationPromises.get(databaseUrl) === migrationPromise) {
+      migrationPromises.delete(databaseUrl);
+    }
+  }).catch(() => {
     if (migrationPromises.get(databaseUrl) === migrationPromise) {
       migrationPromises.delete(databaseUrl);
     }

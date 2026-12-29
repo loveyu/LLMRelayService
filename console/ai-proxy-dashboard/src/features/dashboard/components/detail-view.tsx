@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { ChevronDown, ChevronRight, Copy } from "lucide-react"
 
@@ -318,17 +318,26 @@ export function DetailView({
       ? t("detail.upstreamDisconnected")
       : null
 
-  // Request meta rows for request tab
-  const originalHeadersText = JSON.stringify(record.original_headers ?? {}, null, 2)
-  const forwardHeadersText = JSON.stringify(record.forward_headers ?? {}, null, 2)
-  const responseHeadersText = JSON.stringify(record.response_headers ?? {}, null, 2)
+  // 缓存请求/响应头 JSON 格式化与 SSE 解析，避免切换子视图或交互时重复计算
+  const {
+    originalHeadersText,
+    forwardHeadersText,
+    responseHeadersText,
+    initialRateLimitForwardHeadersText,
+    initialRateLimitResponseHeadersText,
+    sseSegments,
+  } = useMemo(() => ({
+    originalHeadersText: JSON.stringify(record.original_headers ?? {}, null, 2),
+    forwardHeadersText: JSON.stringify(record.forward_headers ?? {}, null, 2),
+    responseHeadersText: JSON.stringify(record.response_headers ?? {}, null, 2),
+    initialRateLimitForwardHeadersText: JSON.stringify(record.initial_rate_limit_forwarded_headers ?? {}, null, 2),
+    initialRateLimitResponseHeadersText: JSON.stringify(record.initial_rate_limit_response_headers ?? {}, null, 2),
+    sseSegments: timing.has_streaming_content
+      ? extractReadableSseSegments(record.response_payload)
+      : { reasoning: "", content: "" },
+  }), [record, timing.has_streaming_content])
   const hasInitialRateLimitSnapshot = record.initial_response_status === 429
     && Boolean(record.initial_rate_limit_route_prefix)
-  const initialRateLimitForwardHeadersText = JSON.stringify(record.initial_rate_limit_forwarded_headers ?? {}, null, 2)
-  const initialRateLimitResponseHeadersText = JSON.stringify(record.initial_rate_limit_response_headers ?? {}, null, 2)
-  const sseSegments = timing.has_streaming_content
-    ? extractReadableSseSegments(record.response_payload)
-    : { reasoning: "", content: "" }
 
   const inputTokens = usage.uncached_input_tokens ?? usage.input_tokens ?? usage.total_input_tokens ?? 0
   const outputTokens = usage.output_tokens ?? usage.total_output_tokens ?? 0

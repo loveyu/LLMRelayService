@@ -403,10 +403,14 @@ export function KeysPage({
                     className="shrink-0 text-primary"
                     title={t("common.copy")}
                     onClick={async () => {
-                      const detail = await getKey(key.id)
-                      const copied = await copyText(detail.key)
-                      if (copied) toast.success(t("keys.keyCopied"))
-                      else toast.error(t("keys.copyFailed"))
+                      try {
+                        const detail = await getKey(key.id)
+                        const copied = await copyText(detail.key)
+                        if (copied) toast.success(t("keys.keyCopied"))
+                        else toast.error(t("keys.copyFailed"))
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : t("keys.copyFailed"))
+                      }
                     }}
                   >
                     <Copy className="h-3.5 w-3.5" />
