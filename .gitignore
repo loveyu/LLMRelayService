@@ -194,4 +194,4 @@ scripts/*
 .github/hooks/
 
 # Rust
-rust-proxy/target/
+rust-proxy/target
